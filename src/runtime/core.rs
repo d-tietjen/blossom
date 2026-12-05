@@ -67,6 +67,23 @@ impl NodeRuntime {
             });
         }
         let group_id = genesis.body.group_id;
+        let verified_epoch_log = if let Some(path) = config.verified_epoch_log_path.take() {
+            if config.trust_mode != TrustMode::Verified || config.mode != RuntimeMode::Consensus {
+                return Err(BlossomError::InvalidConfiguration(
+                    "verified epoch log requires a verified consensus runtime".into(),
+                ));
+            }
+            let (log, recovered) = verified_epochs::VerifiedEpochLog::open(
+                path,
+                &genesis,
+                config.epochchain.take(),
+                config.consensus_node_removal_policy,
+            )?;
+            config.epochchain = Some(recovered);
+            Some(Mutex::new(log))
+        } else {
+            None
+        };
         add_self_consensus_service(&mut config.address_book, &config.self_node);
         let mut state = LocalState::new_with_consensus_node_removal_policy(
             config.self_node,
@@ -242,6 +259,7 @@ impl NodeRuntime {
                 snapshot_path: config.snapshot_path,
                 snapshot_write_lock: Mutex::new(()),
                 verified_vote_log,
+                verified_epoch_log,
                 durable_block_store,
                 trusted_epoch_log,
                 trusted_transition_lock: Mutex::new(()),
@@ -453,11 +471,12 @@ impl NodeRuntime {
         let mut commits = self.subscribe_epoch_commits();
         let wait = async {
             loop {
-                if let Some(epoch) = self
-                    .epochchain()
-                    .epochchain
-                    .into_iter()
-                    .find(|epoch| epoch.body.nonce == nonce)
+                if (self.inner.verified_epoch_log.is_none() || *commits.borrow() >= nonce)
+                    && let Some(epoch) = self
+                        .epochchain()
+                        .epochchain
+                        .into_iter()
+                        .find(|epoch| epoch.body.nonce == nonce)
                 {
                     return Ok(epoch);
                 }
@@ -475,9 +494,30 @@ impl NodeRuntime {
         })?
     }
 
+    pub(crate) fn retry_verified_epoch_publication(&self) -> Result<()> {
+        if self.inner.verified_epoch_log.is_none() {
+            return Ok(());
+        }
+        let published = *self.inner.epoch_commit_tx.borrow();
+        let pending = self
+            .inner
+            .state
+            .read()
+            .expect("state lock poisoned")
+            .epochchain
+            .epochchain
+            .last()
+            .is_some_and(|epoch| epoch.body.nonce > published);
+        if pending {
+            self.publish_epoch_commit()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn publish_epoch_commit(&self) -> Result<()> {
         let (nonce, hash, members) = {
             let state = self.inner.state.read().expect("state lock poisoned");
+            self.append_verified_epochs(&state.epochchain, &[])?;
             let head = state
                 .epochchain
                 .epochchain
@@ -485,18 +525,39 @@ impl NodeRuntime {
                 .ok_or(BlossomError::EmptyEpochChain)?;
             (head.body.nonce, head.hash, head.body.members.clone())
         };
-        self.inner.epoch_commit_tx.send_replace(nonce);
-        self.inner
-            .verified_membership_tx
-            .send_replace(Arc::new(VerifiedMembershipView {
-                group_id: self.inner.group_id,
-                epoch_hash: hash,
-                epoch_nonce: nonce.0,
-                lease_expires_at_unix_millis: 0,
-                valid_until: std::time::Instant::now(),
-                members: Arc::new(members),
-                relays: Arc::new(RelaySet::new()),
-            }));
+        let membership = Arc::new(VerifiedMembershipView {
+            group_id: self.inner.group_id,
+            epoch_hash: hash,
+            epoch_nonce: nonce.0,
+            lease_expires_at_unix_millis: 0,
+            valid_until: std::time::Instant::now(),
+            members: Arc::new(members),
+            relays: Arc::new(RelaySet::new()),
+        });
+        if self.inner.verified_epoch_log.is_some() {
+            // Concurrent publishers can release the state lock in a different
+            // order from their notifications. Publish only durable heads and
+            // keep both watch streams monotonic.
+            self.inner.epoch_commit_tx.send_if_modified(|current| {
+                if *current > nonce {
+                    return false;
+                }
+                *current = nonce;
+                true
+            });
+            self.inner
+                .verified_membership_tx
+                .send_if_modified(|current| {
+                    if current.epoch_nonce > nonce.0 {
+                        return false;
+                    }
+                    *current = membership;
+                    true
+                });
+        } else {
+            self.inner.epoch_commit_tx.send_replace(nonce);
+            self.inner.verified_membership_tx.send_replace(membership);
+        }
         Ok(())
     }
 

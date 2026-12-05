@@ -291,19 +291,24 @@ impl TcpNode {
             } else {
                 interval.tick().await;
             }
-            if config.require_local_pending_block {
+            let drive = if config.require_local_pending_block {
                 let status = self.runtime.status()?;
                 if active_nonce.is_some_and(|nonce| nonce != status.next_nonce) {
                     active_nonce = None;
                 }
-                if active_nonce.is_none() {
-                    if status.pending_blocks == 0 {
-                        continue;
-                    }
+                if active_nonce.is_none() && status.pending_blocks != 0 {
                     active_nonce = Some(status.next_nonce);
                 }
-            }
-            if let Err(error) = self.drive_consensus_once(&config).await {
+                active_nonce.is_some()
+            } else {
+                true
+            };
+            let tick = if drive {
+                self.drive_consensus_once(&config).await.map(|_| ())
+            } else {
+                self.runtime.retry_verified_epoch_publication()
+            };
+            if let Err(error) = tick {
                 if config.continue_after_error {
                     self.runtime.emit_telemetry_failure(
                         "service",
@@ -323,6 +328,7 @@ impl TcpNode {
         &self,
         config: &ConsensusDriverConfig,
     ) -> Result<ConsensusDriverTick> {
+        self.runtime.retry_verified_epoch_publication()?;
         let mut tick = ConsensusDriverTick::default();
         let drive_target = self.runtime.next_epoch_target()?;
         let catch_up_peers = self.runtime.epoch_started_catch_up_services()?;

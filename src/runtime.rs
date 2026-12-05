@@ -110,6 +110,7 @@ mod messages;
 mod multi_group;
 mod recovery;
 mod snapshot;
+mod verified_epochs;
 mod verified_vote;
 
 pub use multi_group::MultiGroupRuntime;
@@ -151,6 +152,7 @@ pub struct RuntimeConfig {
     /// trustless protocol.
     pub trusted_epoch_log_path: Option<PathBuf>,
     verified_vote_log_path: Option<PathBuf>,
+    verified_epoch_log_path: Option<PathBuf>,
     membership_lease_watermarks: BTreeMap<MembershipLeaseChallenge, MembershipLeaseWatermark>,
 }
 
@@ -173,6 +175,7 @@ impl RuntimeConfig {
             block_store_path: None,
             trusted_epoch_log_path: None,
             verified_vote_log_path: None,
+            verified_epoch_log_path: None,
             membership_lease_watermarks: BTreeMap::new(),
         }
     }
@@ -277,6 +280,7 @@ impl RuntimeConfig {
             block_store_path: None,
             trusted_epoch_log_path: None,
             verified_vote_log_path: None,
+            verified_epoch_log_path: None,
             membership_lease_watermarks,
         })
     }
@@ -303,6 +307,16 @@ impl RuntimeConfig {
     /// Preserve both records when recovering a validator with its existing key.
     pub fn with_verified_vote_log_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.verified_vote_log_path = Some(path.into());
+        self
+    }
+
+    /// Stores verified epochs in a dedicated append-only directory.
+    ///
+    /// Previously committed snapshots may seed the log when they share its
+    /// certified history. Leave `snapshot_path` unset to persist only the log
+    /// on each commit. Explicit JSON exports remain available.
+    pub fn with_verified_epoch_log_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.verified_epoch_log_path = Some(path.into());
         self
     }
 
@@ -379,6 +393,7 @@ struct RuntimeInner {
     snapshot_path: Option<PathBuf>,
     snapshot_write_lock: Mutex<()>,
     verified_vote_log: Option<Mutex<verified_vote::VerifiedVoteLog>>,
+    verified_epoch_log: Option<Mutex<verified_epochs::VerifiedEpochLog>>,
     durable_block_store: Option<DurableBlockStore>,
     trusted_epoch_log: Option<TrustedEpochLog>,
     trusted_transition_lock: Mutex<()>,

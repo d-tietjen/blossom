@@ -87,6 +87,7 @@ impl NodeRuntime {
         if suffix.epochs.is_empty() {
             return Ok(false);
         }
+        self.append_verified_epochs(&state.epochchain, &suffix.epochs)?;
         state.epochchain.epochchain.extend(suffix.epochs);
         drop(state);
         self.persist_snapshot()?;
@@ -256,12 +257,33 @@ impl NodeRuntime {
         self.snapshot()?.write_validated_json_atomic(path.as_ref())
     }
 
-    /// Writes a snapshot to the configured path, if one is configured.
+    /// Persists committed epochs and the runtime snapshot to configured storage.
     pub fn persist_snapshot(&self) -> Result<()> {
-        let Some(path) = self.inner.snapshot_path.as_ref() else {
-            return Ok(());
-        };
-        self.write_snapshot(path)
+        if self.inner.verified_epoch_log.is_some() {
+            let state = self.inner.state.read().expect("state lock poisoned");
+            self.append_verified_epochs(&state.epochchain, &[])?;
+        }
+        if let Some(path) = &self.inner.snapshot_path {
+            self.write_snapshot(path)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn append_verified_epochs(
+        &self,
+        chain: &EpochChain,
+        suffix: &[Epoch],
+    ) -> Result<()> {
+        if let Some(log) = &self.inner.verified_epoch_log {
+            log.lock()
+                .map_err(|_| BlossomError::Io("verified epoch log lock poisoned".into()))?
+                .append_missing(
+                    &chain.epochchain,
+                    suffix,
+                    self.inner.consensus_node_removal_policy,
+                )?;
+        }
+        Ok(())
     }
 
     /// Fetches the first durable block for `nonce`, when a block store is configured.
