@@ -1800,7 +1800,7 @@ pub(crate) fn block_merkle_root(blocks: &BTreeMap<HashType, Block>) -> HashType 
     }
 }
 
-fn build_verified_epoch(
+pub(crate) fn build_verified_epoch(
     previous: &Epoch,
     blocks: BTreeMap<HashType, Block>,
     removal_policy: ConsensusNodeRemovalPolicy,

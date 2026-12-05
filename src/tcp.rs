@@ -416,7 +416,7 @@ impl TcpNode {
                 .await?;
             if report.failed() != 0 {
                 self.runtime.schedule_dispatch_retry(round, blocks_hash)?;
-                if grace.is_none() {
+                if grace.is_none() && !self.runtime.uses_verified_views() {
                     tick.dispatch_broadcasts += 1;
                     return Ok(tick);
                 }
@@ -424,6 +424,13 @@ impl TcpNode {
             tick.dispatch_broadcasts += 1;
         }
         if self.runtime.next_epoch_target()? != drive_target {
+            return Ok(tick);
+        }
+        if self.runtime.uses_verified_views() {
+            let targets = self.runtime.round_consensus_services(round)?;
+            for request in self.runtime.tick_verified_views()? {
+                self.broadcast_request_to(targets.clone(), request).await?;
+            }
             return Ok(tick);
         }
         if self.runtime.trust_mode().is_trusted()
@@ -683,32 +690,46 @@ impl TcpNode {
     }
 
     pub async fn catch_up_from_epoch_started_peers(&self, peers: &[Service]) -> Result<usize> {
+        self.catch_up_certified_pages(peers, 4096).await
+    }
+
+    /// Pulls one bounded page of certified history from the supplied peers.
+    /// Returns after the first accepted extension or after checking each peer.
+    pub async fn catch_up_certified_pages(
+        &self,
+        peers: &[Service],
+        max_epochs: u32,
+    ) -> Result<usize> {
         let mut updates = 0usize;
         let mut successful_responses = 0usize;
         let mut last_error = None;
         for service in peers {
-            let local_tip = self
-                .runtime
-                .epochchain()
-                .epochchain
-                .last()
-                .cloned()
-                .ok_or(BlossomError::EmptyEpochChain)?;
+            let local_tip = self.runtime.status()?;
             let request = if self.runtime.trust_mode().is_trusted() {
                 WireRequest::EpochChain
             } else {
                 WireRequest::CertifiedEpochSuffix {
-                    anchor_hash: local_tip.hash,
-                    anchor_nonce: local_tip.body.nonce,
-                    max_epochs: 4096,
+                    anchor_hash: local_tip.last_epoch,
+                    anchor_nonce: local_tip.last_epoch_nonce,
+                    max_epochs,
                 }
             };
             match self.services.request(service, &request).await {
                 Ok(WireResponse::CertifiedEpochSuffix(suffix)) => {
                     successful_responses += 1;
-                    if self.runtime.catch_up_certified_suffix(suffix)? {
-                        updates += 1;
-                        break;
+                    match self.runtime.catch_up_certified_suffix(suffix) {
+                        Ok(true) => {
+                            updates += 1;
+                            break;
+                        }
+                        Ok(false) | Err(BlossomError::InvalidEpochNonce)
+                            if self.runtime.status()?.last_epoch_nonce
+                                > local_tip.last_epoch_nonce =>
+                        {
+                            break;
+                        }
+                        Ok(false) => {}
+                        Err(error) => return Err(error),
                     }
                 }
                 Ok(WireResponse::EpochChain(chain)) => {
@@ -759,7 +780,16 @@ impl TcpNode {
         targets: Vec<Service>,
         msg: Msg,
     ) -> Result<BroadcastReport> {
-        let frame = EncodedFrame::encode_wire_request(&WireRequest::Message(msg))?;
+        self.broadcast_request_to(targets, WireRequest::Message(msg))
+            .await
+    }
+
+    async fn broadcast_request_to(
+        &self,
+        targets: Vec<Service>,
+        request: WireRequest,
+    ) -> Result<BroadcastReport> {
+        let frame = EncodedFrame::encode_wire_request(&request)?;
         let requests = targets.into_iter().map(|service| {
             let client = self.services.clone();
             let frame = frame.clone();
@@ -864,6 +894,7 @@ fn request_drives_consensus(request: &WireRequest) -> bool {
         | WireRequest::SubmitBlock(_)
         | WireRequest::PrefillDispatch(_)
         | WireRequest::Message(_)
+        | WireRequest::VerifiedViews(_)
         | WireRequest::SendNonce(_)
         | WireRequest::BlockNonce(_)
         | WireRequest::SendBlock(_) => true,
@@ -1188,6 +1219,10 @@ async fn handle_runtime_request(
                 runtime.receive_message(message)?,
             )),
         },
+        WireRequest::VerifiedViews(messages) => {
+            runtime.receive_verified_views(messages)?;
+            Ok(WireResponse::Ok)
+        }
         WireRequest::SendNonce(_) | WireRequest::BlockNonce(_) => Ok(WireResponse::Ok),
         WireRequest::GetBlock(nonce) => match runtime.durable_block_by_nonce(nonce)? {
             Some(block) => Ok(WireResponse::Block(block)),

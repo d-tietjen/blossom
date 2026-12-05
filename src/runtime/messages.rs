@@ -8,6 +8,20 @@ impl NodeRuntime {
         let span = self.start_telemetry_span(message_telemetry_meta(&message));
         let result = (|| {
             self.ensure_consensus_mode("receive consensus message")?;
+            if self.uses_verified_views()
+                && !matches!(
+                    &message,
+                    Msg::Dispatch(_)
+                        | Msg::EchoResponse(_)
+                        | Msg::EchoRequest(_)
+                        | Msg::EchoReDispatch(_)
+                        | Msg::EpochStarted(_)
+                )
+            {
+                return Err(BlossomError::WireProtocol(
+                    "message is unavailable in verified view consensus".into(),
+                ));
+            }
             self.verify_message_envelope(&message)?;
             if self.buffer_future_round_message_if_needed(&message)? {
                 return Ok(MessageReceipt::accepted("future_round_buffered"));
@@ -654,6 +668,11 @@ impl NodeRuntime {
 
     /// Attempts to reconcile an externally supplied commit with local round state.
     pub fn try_reconcile_commit(&self, message: ReconcileCommit) -> Result<MessageReceipt> {
+        if self.uses_verified_views() {
+            return Err(BlossomError::WireProtocol(
+                "reconciliation requires a verified view decision".into(),
+            ));
+        }
         if self.inner.trust_mode.is_trusted() {
             return Err(BlossomError::InvalidConfiguration(
                 "trusted mode does not accept verified reconcile commits".to_string(),

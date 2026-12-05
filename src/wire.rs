@@ -117,6 +117,8 @@ pub enum WireRequest {
         hashes: Vec<HashType>,
     },
     SendBlock(Block),
+    /// Bounded batch of authenticated single-round recovery messages.
+    VerifiedViews(Vec<crate::verified_view::envelope::ViewEnvelope>),
 }
 
 #[derive(Serialize, Deserialize, BorshSerialize, BorshDeserialize, Debug, Clone)]

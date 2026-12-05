@@ -11,9 +11,11 @@ use serde::{Deserialize, Serialize};
 
 use super::{ViewChangeCertificate, ViewChangeReport, ViewQuorum, ViewVote, ViewVotePhase};
 use crate::block::Block;
+use crate::blossom::Commit;
 use crate::crypto::{PubKey, SecretSigner, Signature};
 use crate::error::{BlossomError, Result};
 use crate::hash::HashType;
+use crate::messages::MSGKey;
 use crate::runtime::EpochTarget;
 
 /// Authenticated traffic for one attempt at committing an epoch.
@@ -29,6 +31,8 @@ pub enum ViewEnvelope {
         reporter: PubKey,
         /// Signed report and any earlier prepared certificate.
         report: ViewChangeReport,
+        /// Exact candidate data when the report carries a prepared certificate.
+        prepared_blocks: Option<BTreeMap<HashType, Block>>,
     },
     /// The selected proposer supplies the exact candidate and its evidence.
     Proposal(ViewProposal),
@@ -57,13 +61,20 @@ pub enum ViewEnvelope {
         /// Blocks to validate against the candidate committed by the proof.
         blocks: BTreeMap<HashType, Block>,
     },
+    /// A portable epoch share produced after the runtime verifies a decision.
+    Portable {
+        /// Exact epoch of the portable share.
+        epoch: EpochTarget,
+        /// Existing Blossom final commit with an epoch hash signature.
+        commit: Commit,
+    },
 }
 
 impl ViewEnvelope {
     /// Epoch named by the statement or proof.
     pub fn epoch(&self) -> &EpochTarget {
         match self {
-            Self::ViewChange { epoch, .. } => epoch,
+            Self::ViewChange { epoch, .. } | Self::Portable { epoch, .. } => epoch,
             Self::Proposal(proposal) => &proposal.vote.epoch,
             Self::Prepare { vote, .. } | Self::Commit { vote, .. } => &vote.epoch,
             Self::Decision { proof, .. } => &proof.vote.epoch,
@@ -71,17 +82,20 @@ impl ViewEnvelope {
     }
 
     /// View named by the statement or proof.
+    /// Portable epoch shares have no view number and return zero.
     pub fn view(&self) -> u64 {
         match self {
             Self::ViewChange { view, .. } => *view,
             Self::Proposal(proposal) => proposal.vote.view,
             Self::Prepare { vote, .. } | Self::Commit { vote, .. } => vote.view,
             Self::Decision { proof, .. } => proof.vote.view,
+            Self::Portable { .. } => 0,
         }
     }
 
     /// Verifies the authenticated statement against the prior validator set.
-    /// Proposal and decision blocks still require runtime validation.
+    /// Blocks still require runtime validation. A portable share requires a
+    /// matching valid decision before the runtime can count it.
     pub fn verify(&self, epoch: &EpochTarget, committee: &BTreeSet<PubKey>) -> Result<()> {
         if self.epoch() != epoch {
             return Err(BlossomError::InvalidEpochNonce);
@@ -91,8 +105,16 @@ impl ViewEnvelope {
                 view,
                 reporter,
                 report,
+                prepared_blocks,
                 ..
-            } => report.verify(epoch, *view, reporter, committee),
+            } => {
+                if prepared_blocks.is_some() != report.prepared.is_some() {
+                    return Err(BlossomError::WireProtocol(
+                        "view-change report and prepared blocks must be supplied together".into(),
+                    ));
+                }
+                report.verify(epoch, *view, reporter, committee)
+            }
             Self::Proposal(proposal) => proposal.verify(committee),
             Self::Prepare {
                 vote,
@@ -115,8 +137,32 @@ impl ViewEnvelope {
                 vote.verify(phase, voter, signature)
             }
             Self::Decision { proof, .. } => proof.verify(ViewVotePhase::Commit, epoch, committee),
+            Self::Portable { commit, .. } => verify_portable_share(commit, epoch, committee),
         }
     }
+}
+
+fn verify_portable_share(
+    commit: &Commit,
+    epoch: &EpochTarget,
+    committee: &BTreeSet<PubKey>,
+) -> Result<()> {
+    let header = &commit.header;
+    if header.last_epoch != epoch.last_epoch || header.nonce != epoch.nonce {
+        return Err(BlossomError::InvalidEpochNonce);
+    }
+    if !committee.contains(&header.sender) {
+        return Err(BlossomError::UnknownSender);
+    }
+    let body = &commit.body;
+    let (Some(hash), Some(signature)) = (body.epoch_hash, &body.epoch_signature) else {
+        return Err(BlossomError::FailedConsensus);
+    };
+    if header.round != 0 || !body.consensus || body.signature_tree_insert.is_some() {
+        return Err(BlossomError::FailedConsensus);
+    }
+    header.verify_signature(MSGKey::Commit, body)?;
+    signature.verify(hash.as_ref(), &header.sender)
 }
 
 /// A proposal from the deterministically selected validator for a view.
@@ -217,6 +263,7 @@ fn proposal_signing_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blossom::{CommitBody, Header};
     use crate::{ConsensusGroupId, Keypair, Nonce, SecKey};
 
     #[test]
@@ -248,6 +295,34 @@ mod tests {
                 .collect(),
             vote: prepared_vote,
         };
+        let mut block = Block::empty_with_nonce(epoch.nonce);
+        block.body.last_epoch = epoch.last_epoch;
+        block.sign_with(&signers[0]);
+        let block_hash = block.hash;
+        let change = ViewEnvelope::ViewChange {
+            epoch: epoch.clone(),
+            view: 1,
+            reporter: signers[0].public_key(),
+            report: ViewChangeReport::sign(&epoch, 1, Some(prepared.clone()), &signers[0]),
+            prepared_blocks: Some(BTreeMap::from([(block_hash, block)])),
+        };
+        let wire = borsh::to_vec(&change).unwrap();
+        let mut received = borsh::from_slice::<ViewEnvelope>(&wire).unwrap();
+        received.verify(&epoch, &committee).unwrap();
+        let ViewEnvelope::ViewChange {
+            prepared_blocks, ..
+        } = &mut received
+        else {
+            panic!("expected a view-change report");
+        };
+        prepared_blocks.take().unwrap()[&block_hash]
+            .verify_integrity()
+            .unwrap();
+        assert!(matches!(
+            received.verify(&epoch, &committee),
+            Err(BlossomError::WireProtocol(_))
+        ));
+
         let view_change = ViewChangeCertificate {
             epoch: epoch.clone(),
             view: 1,
@@ -295,6 +370,47 @@ mod tests {
         assert_eq!(
             ViewEnvelope::Proposal(changed).verify(&epoch, &committee),
             Err(BlossomError::FailedConsensus)
+        );
+    }
+
+    #[test]
+    fn portable_epoch_share_verifies_both_signatures() {
+        let signer = Keypair::from_secret(SecKey([42; 32])).signer();
+        let committee = BTreeSet::from([signer.public_key()]);
+        let epoch = EpochTarget {
+            group_id: ConsensusGroupId::default(),
+            last_epoch: HashType::hash(b"committed epoch"),
+            nonce: Nonce::new(1),
+        };
+        let hash = HashType::hash(b"decided candidate");
+        let sign_share = |signed_hash: HashType| {
+            let body = CommitBody {
+                consensus: true,
+                signature_tree_insert: None,
+                epoch_hash: Some(hash),
+                epoch_signature: Some(signer.sign(signed_hash.as_ref())),
+            };
+            let mut header = Header {
+                sender: signer.public_key(),
+                last_epoch: epoch.last_epoch,
+                nonce: epoch.nonce,
+                round: 0,
+                signature: Signature::default(),
+            };
+            header.signature = signer.sign(header.signature_hash(MSGKey::Commit, &body).as_ref());
+            ViewEnvelope::Portable {
+                epoch: epoch.clone(),
+                commit: Commit { header, body },
+            }
+        };
+        let wire = borsh::to_vec(&sign_share(hash)).unwrap();
+        borsh::from_slice::<ViewEnvelope>(&wire)
+            .unwrap()
+            .verify(&epoch, &committee)
+            .unwrap();
+        assert_eq!(
+            sign_share(HashType::hash(b"different epoch")).verify(&epoch, &committee),
+            Err(BlossomError::SignatureError)
         );
     }
 }

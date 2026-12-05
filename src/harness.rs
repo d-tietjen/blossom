@@ -545,6 +545,7 @@ fn request_kind(request: &WireRequest) -> &'static str {
         WireRequest::GetBlock(_) => "get_block",
         WireRequest::GetBlocksByHash { .. } => "get_blocks_by_hash",
         WireRequest::SendBlock(_) => "send_block",
+        WireRequest::VerifiedViews(_) => "verified_views",
     }
 }
 

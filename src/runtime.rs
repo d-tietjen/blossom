@@ -111,6 +111,9 @@ mod multi_group;
 mod recovery;
 mod snapshot;
 mod verified_epochs;
+mod verified_view_commit;
+mod verified_view_consensus;
+mod verified_view_log;
 mod verified_vote;
 
 pub use multi_group::MultiGroupRuntime;
@@ -153,6 +156,7 @@ pub struct RuntimeConfig {
     pub trusted_epoch_log_path: Option<PathBuf>,
     verified_vote_log_path: Option<PathBuf>,
     verified_epoch_log_path: Option<PathBuf>,
+    verified_view_log: Option<(PathBuf, std::time::Duration)>,
     membership_lease_watermarks: BTreeMap<MembershipLeaseChallenge, MembershipLeaseWatermark>,
 }
 
@@ -176,6 +180,7 @@ impl RuntimeConfig {
             trusted_epoch_log_path: None,
             verified_vote_log_path: None,
             verified_epoch_log_path: None,
+            verified_view_log: None,
             membership_lease_watermarks: BTreeMap::new(),
         }
     }
@@ -281,6 +286,7 @@ impl RuntimeConfig {
             trusted_epoch_log_path: None,
             verified_vote_log_path: None,
             verified_epoch_log_path: None,
+            verified_view_log: None,
             membership_lease_watermarks,
         })
     }
@@ -317,6 +323,19 @@ impl RuntimeConfig {
     /// on each commit. Explicit JSON exports remain available.
     pub fn with_verified_epoch_log_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.verified_epoch_log_path = Some(path.into());
+        self
+    }
+
+    /// Enables rotating verified views for a single-round validator set.
+    ///
+    /// Every validator in the group must use the same consensus profile.
+    /// Verified epoch and portable vote logs must also be configured.
+    pub fn with_verified_view_log(
+        mut self,
+        path: impl Into<PathBuf>,
+        base_timeout: std::time::Duration,
+    ) -> Self {
+        self.verified_view_log = Some((path.into(), base_timeout));
         self
     }
 
@@ -394,6 +413,7 @@ struct RuntimeInner {
     snapshot_write_lock: Mutex<()>,
     verified_vote_log: Option<Mutex<verified_vote::VerifiedVoteLog>>,
     verified_epoch_log: Option<Mutex<verified_epochs::VerifiedEpochLog>>,
+    verified_views: Option<Mutex<verified_view_consensus::VerifiedViewService>>,
     durable_block_store: Option<DurableBlockStore>,
     trusted_epoch_log: Option<TrustedEpochLog>,
     trusted_transition_lock: Mutex<()>,

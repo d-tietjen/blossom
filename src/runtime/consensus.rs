@@ -575,6 +575,9 @@ impl NodeRuntime {
         allow_omissions: bool,
     ) -> Result<Option<Verification>> {
         self.ensure_consensus_mode("produce verification")?;
+        if self.uses_verified_views() {
+            return Ok(None);
+        }
         let _trusted_transition = self.inner.trusted_epoch_log.as_ref().map(|_| {
             self.inner
                 .trusted_transition_lock
@@ -941,6 +944,9 @@ impl NodeRuntime {
     /// Produces this node's proposal when the requested round is ready.
     pub fn try_produce_proposal(&self, round: u8) -> Result<Option<Proposal>> {
         self.ensure_consensus_mode("produce proposal")?;
+        if self.uses_verified_views() {
+            return Ok(None);
+        }
         if self.inner.trust_mode.is_trusted() {
             return Err(BlossomError::InvalidConfiguration(
                 "trusted mode uses confirmation quorum finality, not proposals".to_string(),
@@ -1045,6 +1051,9 @@ impl NodeRuntime {
     /// Produces this node's commit when the requested round is ready.
     pub fn try_produce_commit(&self, round: u8) -> Result<Option<Commit>> {
         self.ensure_consensus_mode("produce commit")?;
+        if self.uses_verified_views() {
+            return Ok(None);
+        }
         if self.inner.trust_mode.is_trusted() {
             return Err(BlossomError::InvalidConfiguration(
                 "trusted mode uses confirmation quorum finality, not commit votes".to_string(),

@@ -224,6 +224,30 @@ impl NodeRuntime {
             .epochchain
             .last()
             .ok_or(BlossomError::EmptyEpochChain)?;
+        let verified_views = if let Some((path, timeout)) = config.verified_view_log.take() {
+            let committee: BTreeSet<_> = committed_epoch.body.verifiers.keys().copied().collect();
+            if config.trust_mode != TrustMode::Verified
+                || config.mode != RuntimeMode::Consensus
+                || verified_epoch_log.is_none()
+                || verified_vote_log.is_none()
+                || committee.len() > committed_parameters.quorum_size.get()
+                || !committee.contains(&state.self_node.public_key())
+                || timeout.is_zero()
+                || timeout > std::time::Duration::from_secs(60)
+            {
+                return Err(BlossomError::InvalidConfiguration(
+                    "verified views require a single-round validator, durable votes and epochs, and a timeout up to 60 seconds".into(),
+                ));
+            }
+            if signer.is_none() {
+                return Err(BlossomError::MissingSecretKey);
+            }
+            Some(Mutex::new(
+                verified_view_consensus::VerifiedViewService::new(path, timeout),
+            ))
+        } else {
+            None
+        };
         let initial_membership = Arc::new(VerifiedMembershipView {
             group_id,
             epoch_hash: committed_epoch.hash,
@@ -260,6 +284,7 @@ impl NodeRuntime {
                 snapshot_write_lock: Mutex::new(()),
                 verified_vote_log,
                 verified_epoch_log,
+                verified_views,
                 durable_block_store,
                 trusted_epoch_log,
                 trusted_transition_lock: Mutex::new(()),
