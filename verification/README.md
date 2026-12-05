@@ -90,3 +90,23 @@ PATH="/opt/homebrew/opt/openjdk@17/bin:$PATH" \
 ```
 
 Current result: direct Apalache checks pass for both TLA+ invariants.
+
+### Verified view changes
+
+`BlossomVerifiedViews.tla` models one epoch across two views with four
+validators, one of which can equivocate. It checks that conflicting candidates
+cannot both obtain commit certificates. The model assumes authenticated votes,
+durable view changes, and prevalidated candidates.
+
+```sh
+cd verification/tla
+java -cp /path/to/tla2tools.jar tlc2.TLC \
+  -workers 4 -config BlossomVerifiedViews.cfg BlossomVerifiedViews
+```
+
+The two-view check explored 66,120 reachable states without a conflicting
+commit. The recovery witness described in the configuration shows that three
+honest validators can certify a candidate in view two after splitting their
+prepare votes in view one. This bound covers symbolic consensus only. Runtime
+conformance, crash recovery, and liveness across arbitrary views require their
+own checks.

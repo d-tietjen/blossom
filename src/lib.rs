@@ -101,6 +101,8 @@ pub mod state;
 pub mod subset_gossip;
 /// TCP nodes, drivers, and connection helpers.
 pub mod tcp;
+/// Authenticated certificates for verified single-round recovery views.
+pub mod verified_view;
 
 #[cfg(feature = "post-quantum")]
 pub mod peer_tls;
