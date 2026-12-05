@@ -248,7 +248,12 @@ impl NodeRuntime {
 
     /// Writes a fresh runtime snapshot atomically to `path`.
     pub fn write_snapshot(&self, path: impl AsRef<Path>) -> Result<()> {
-        self.snapshot()?.write_json_atomic(path)
+        let _write = self
+            .inner
+            .snapshot_write_lock
+            .lock()
+            .map_err(|_| BlossomError::Io("runtime snapshot lock poisoned".into()))?;
+        self.snapshot()?.write_validated_json_atomic(path.as_ref())
     }
 
     /// Writes a snapshot to the configured path, if one is configured.

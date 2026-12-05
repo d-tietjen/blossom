@@ -42,7 +42,7 @@ fair-block-ordering = []
 filtered-transactions = []
 high-availability = ["active-active", "dep:hmac"]
 insecure-fast-hash = ["dep:xxhash-rust"]
-post-quantum = ["dep:ml-dsa", "borsh/rc"]
+post-quantum = ["dep:aws-lc-rs", "borsh/rc", "dep:rustls", "dep:tokio-rustls"]
 telemetry = ["fast-telemetry/macros", "fast-telemetry/runtime"]
 eden-logger = ["dep:eden_logger"]
 observability = ["telemetry", "eden-logger"]
@@ -53,6 +53,7 @@ propagation-inventory = []
 propagation-push = []
 
 [dependencies]
+aws-lc-rs = { version = "=1.19.0", optional = true }
 borsh = { version = "1.5.7", features = ["derive"] }
 bytes = "1.11.1"
 clap = { version = "4.5", features = ["derive", "env"] }
@@ -65,16 +66,17 @@ hmac = { version = "=0.12.1", optional = true }
 indextreemap = "0.2.0"
 itoa = "1.0.15"
 log = "0.4.28"
-ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "zeroize"], optional = true }
 openraft = { version = "=0.9.25", features = ["serde", "storage-v2"], optional = true }
 rand_core = { version = "0.6.4", features = ["getrandom"] }
 rs_merkle = "1.5.0"
+rustls = { version = "=0.23.48", default-features = false, features = ["std", "aws_lc_rs"], optional = true }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
 sha2 = "0.10.9"
 shardlog = "=0.1.0"
 thiserror = "1.0.69"
 tokio = { version = "1.48", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs"], optional = true }
 xxhash-rust = { version = "0.8.15", features = ["xxh3"], optional = true }
 zeroize = "1.8.2"
 

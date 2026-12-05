@@ -462,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn secret_signer_reuses_key_material_without_changing_signatures() {
+    fn secret_signer_reuses_key_material_and_produces_valid_signatures() {
         let keypair = Keypair::generate();
         let signer = keypair.signer();
         let message = b"cached signer";
@@ -471,7 +471,9 @@ mod tests {
 
         assert_eq!(signer.public_key(), keypair.public);
         assert!(signer.matches_public_key(&keypair.public));
+        #[cfg(not(feature = "post-quantum"))]
         assert_eq!(signature, expected);
+        assert!(expected.verify(message, &keypair.public).is_ok());
         assert!(signature.verify(message, &keypair.public).is_ok());
     }
 

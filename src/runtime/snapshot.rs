@@ -1,6 +1,7 @@
 //! Versioned runtime snapshot decoding and node-identity validation.
 
 use super::*;
+use rand_core::{OsRng, RngCore};
 
 impl RuntimeSnapshotV1 {
     /// Supported JSON snapshot format version.
@@ -19,41 +20,43 @@ impl RuntimeSnapshotV1 {
     /// Durably replaces a JSON snapshot using file and directory synchronization.
     pub fn write_json_atomic(&self, path: impl AsRef<Path>) -> Result<()> {
         self.validate()?;
-        let path = path.as_ref();
-        if let Some(parent) = path
+        self.write_validated_json_atomic(path.as_ref())
+    }
+
+    pub(super) fn write_validated_json_atomic(&self, path: &Path) -> Result<()> {
+        let parent = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            fs::create_dir_all(parent).map_err(|err| BlossomError::Io(err.to_string()))?;
-        }
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).map_err(snapshot_io)?;
         let file_name = path
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("runtime-snapshot.json");
-        let tmp = path.with_file_name(format!("{file_name}.tmp"));
-        let bytes = serde_json::to_vec_pretty(self)
-            .map_err(|err| BlossomError::WireProtocol(format!("encode runtime snapshot: {err}")))?;
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
+        let tmp = path.with_file_name(format!(".{file_name}-{:016x}.tmp", OsRng.next_u64()));
+        let file = OpenOptions::new()
+            .create_new(true)
             .write(true)
             .open(&tmp)
-            .map_err(|err| BlossomError::Io(err.to_string()))?;
-        file.write_all(&bytes)
-            .map_err(|err| BlossomError::Io(err.to_string()))?;
-        file.sync_all()
-            .map_err(|err| BlossomError::Io(err.to_string()))?;
-        drop(file);
-        fs::rename(&tmp, path).map_err(|err| BlossomError::Io(err.to_string()))?;
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
+            .map_err(snapshot_io)?;
+        let result = (|| {
+            let mut writer = BufWriter::new(file);
+            serde_json::to_writer(&mut writer, self).map_err(|err| {
+                BlossomError::WireProtocol(format!("encode runtime snapshot: {err}"))
+            })?;
+            writer.flush().map_err(snapshot_io)?;
+            writer.get_ref().sync_all().map_err(snapshot_io)?;
+            drop(writer);
+            fs::rename(&tmp, path).map_err(snapshot_io)?;
             File::open(parent)
                 .and_then(|directory| directory.sync_all())
-                .map_err(|err| BlossomError::Io(err.to_string()))?;
+                .map_err(snapshot_io)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
         }
-        Ok(())
+        result
     }
 
     /// Validates format, genesis, chain linkage, certificates, and membership.
@@ -162,4 +165,8 @@ impl RuntimeSnapshotV1 {
         }
         Ok(())
     }
+}
+
+fn snapshot_io(error: std::io::Error) -> BlossomError {
+    BlossomError::Io(error.to_string())
 }

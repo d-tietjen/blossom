@@ -224,6 +224,7 @@ impl NodeRuntime {
                 consensus_parameters: committed_parameters,
                 consensus_node_removal_policy: config.consensus_node_removal_policy,
                 snapshot_path: config.snapshot_path,
+                snapshot_write_lock: Mutex::new(()),
                 durable_block_store,
                 trusted_epoch_log,
                 trusted_transition_lock: Mutex::new(()),

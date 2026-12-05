@@ -44,6 +44,8 @@ struct TcpServicePool {
 pub struct TcpServiceClient {
     pool: Arc<TcpServicePool>,
     group_id: Option<ConsensusGroupId>,
+    #[cfg(feature = "post-quantum")]
+    peer_tls: Option<Arc<crate::peer_tls::PeerTls>>,
     /// Total budget including pool wait, connection and identical-frame retries.
     request_timeout: Duration,
 }
@@ -80,6 +82,8 @@ impl TcpServiceClient {
                 max_connections,
             }),
             group_id: None,
+            #[cfg(feature = "post-quantum")]
+            peer_tls: None,
             request_timeout: DEFAULT_TCP_REQUEST_TIMEOUT,
         }
     }
@@ -114,6 +118,34 @@ impl TcpServiceClient {
     /// Returns the maximum number of persistent connections owned by this pool.
     pub fn max_connections(&self) -> usize {
         self.pool.max_connections
+    }
+
+    #[cfg(feature = "post-quantum")]
+    pub fn with_peer_tls(self, tls: Arc<crate::peer_tls::PeerTls>) -> Self {
+        let mut client = Self::with_max_connections(
+            NonZeroUsize::new(self.pool.max_connections).expect("positive pool size"),
+        );
+        client.group_id = self.group_id;
+        client.request_timeout = self.request_timeout;
+        client.peer_tls = Some(tls);
+        client
+    }
+
+    fn pool_key(&self, service: &Service) -> String {
+        let address = service.socket_addr();
+        #[cfg(feature = "post-quantum")]
+        if self.peer_tls.is_some() {
+            return format!("{}@{address}", service.public_key);
+        }
+        address
+    }
+
+    async fn connect_service(&self, service: &Service) -> Result<TcpConnection> {
+        #[cfg(feature = "post-quantum")]
+        if let Some(tls) = self.peer_tls.as_ref() {
+            return TcpConnection::connect_peer(service, tls).await;
+        }
+        TcpConnection::connect(service.socket_addr()).await
     }
 
     pub async fn request(&self, service: &Service, request: &WireRequest) -> Result<WireResponse> {
@@ -158,8 +190,8 @@ impl TcpServiceClient {
         service: &Service,
         frame: &EncodedFrame,
     ) -> Result<WireResponse> {
-        let address = service.socket_addr();
-        let connection = self.connection(&address).await?;
+        let pool_key = self.pool_key(service);
+        let connection = self.connection(service, &pool_key).await?;
         let response = {
             let mut connection = connection.connection.lock().await;
             connection.request_frame(frame).await
@@ -167,9 +199,9 @@ impl TcpServiceClient {
         match response {
             Ok(response) => Ok(response),
             Err(first_error) => {
-                self.remove_connection(&address, &connection).await;
+                self.remove_connection(&pool_key, &connection).await;
                 drop(connection);
-                let replacement = self.connection(&address).await?;
+                let replacement = self.connection(service, &pool_key).await?;
                 let mut replacement = replacement.connection.lock().await;
                 replacement.request_frame(frame).await.map_err(|second_error| {
                     BlossomError::ExternalService(format!("persistent request failed ({first_error}); reconnect failed ({second_error})"))
@@ -178,12 +210,16 @@ impl TcpServiceClient {
         }
     }
 
-    async fn connection(&self, address: &str) -> Result<Arc<PooledTcpConnection>> {
+    async fn connection(
+        &self,
+        service: &Service,
+        pool_key: &str,
+    ) -> Result<Arc<PooledTcpConnection>> {
         let mut last_error = None;
         for attempt in 0..CONNECT_ATTEMPTS {
             let permit = loop {
                 let mut connections = self.pool.connections.lock().await;
-                if let Some(connection) = connections.get(address).cloned() {
+                if let Some(connection) = connections.get(pool_key).cloned() {
                     return Ok(connection);
                 }
                 match self.pool.slots.clone().try_acquire_owned() {
@@ -206,7 +242,7 @@ impl TcpServiceClient {
                 drop(connections);
                 tokio::time::sleep(Duration::from_millis(1)).await;
             };
-            match TcpConnection::connect(address).await {
+            match self.connect_service(service).await {
                 Ok(connection) => {
                     let connection = Arc::new(PooledTcpConnection {
                         connection: Mutex::new(connection),
@@ -214,7 +250,7 @@ impl TcpServiceClient {
                     });
                     let mut connections = self.pool.connections.lock().await;
                     return Ok(connections
-                        .entry(address.to_string())
+                        .entry(pool_key.to_owned())
                         .or_insert_with(|| connection.clone())
                         .clone());
                 }
@@ -227,7 +263,7 @@ impl TcpServiceClient {
         }
         Err(last_error.unwrap_or_else(|| {
             BlossomError::Io(format!(
-                "failed to connect to {address} after {CONNECT_ATTEMPTS} attempts"
+                "failed to connect to {pool_key} after {CONNECT_ATTEMPTS} attempts"
             ))
         }))
     }

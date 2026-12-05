@@ -1,7 +1,7 @@
 //! ML-DSA-65 signing for verified post-quantum networks.
 
-use ml_dsa::{
-    MlDsa65, Signature as MlDsaSignature, Signer as _, SigningKey, Verifier, VerifyingKey,
+use aws_lc_rs::signature::{
+    KeyPair, ML_DSA_65, ML_DSA_65_SIGNING, PqdsaKeyPair, UnparsedPublicKey,
 };
 use sha2::{Digest, Sha256};
 
@@ -14,17 +14,20 @@ pub(super) const SIGNATURE_LENGTH: usize = VERIFYING_KEY_LENGTH + ML_DSA_SIGNATU
 const IDENTITY_DOMAIN: &[u8] = b"blossom.identity.ml-dsa-65.v1";
 
 pub(super) struct Signer {
-    key: SigningKey<MlDsa65>,
+    key: PqdsaKeyPair,
     verifying_key: [u8; VERIFYING_KEY_LENGTH],
     public_key: PubKey,
 }
 
 impl Signer {
     pub(super) fn new(secret: &SecKey) -> Self {
-        let seed = zeroize::Zeroizing::new((*secret.as_array()).into());
-        let key = SigningKey::<MlDsa65>::from_seed(&seed);
-        let verifying_key: &VerifyingKey<MlDsa65> = key.as_ref();
-        let verifying_key = verifying_key.encode().into();
+        let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, secret.as_ref())
+            .expect("AWS-LC could not expand the ML-DSA-65 signing seed");
+        let verifying_key = key
+            .public_key()
+            .as_ref()
+            .try_into()
+            .expect("AWS-LC returned an unexpected ML-DSA-65 public key length");
         let public_key = identity(&verifying_key);
         Self {
             key,
@@ -38,10 +41,11 @@ impl Signer {
     }
 
     pub(super) fn sign(&self, message: &[u8]) -> Signature {
-        let signature = self.key.sign(message).encode();
         let mut bytes = [0; SIGNATURE_LENGTH];
         bytes[..VERIFYING_KEY_LENGTH].copy_from_slice(&self.verifying_key);
-        bytes[VERIFYING_KEY_LENGTH..].copy_from_slice(&signature);
+        self.key
+            .sign(message, &mut bytes[VERIFYING_KEY_LENGTH..])
+            .expect("AWS-LC ML-DSA-65 signing failed");
         Signature::from_bytes(bytes)
     }
 }
@@ -69,10 +73,8 @@ pub(super) fn verify(signature: &Signature, message: &[u8], public_key: &PubKey)
     if identity(key_bytes) != *public_key {
         return Err(BlossomError::SignatureError);
     }
-    let key = VerifyingKey::<MlDsa65>::decode(&(*key_bytes).into());
-    let signature = MlDsaSignature::<MlDsa65>::try_from(signature_bytes)
-        .map_err(|_| BlossomError::SignatureError)?;
-    key.verify(message, &signature)
+    UnparsedPublicKey::new(&ML_DSA_65, key_bytes.as_slice())
+        .verify(message, signature_bytes)
         .map_err(|_| BlossomError::SignatureError)
 }
 

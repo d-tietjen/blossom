@@ -101,6 +101,9 @@ pub mod state;
 pub mod subset_gossip;
 /// TCP nodes, drivers, and connection helpers.
 pub mod tcp;
+
+#[cfg(feature = "post-quantum")]
+pub mod peer_tls;
 /// Structured protocol telemetry and optional exporters.
 pub mod telemetry;
 #[cfg(feature = "trusted-checkpoint-dag")]

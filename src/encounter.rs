@@ -30,7 +30,7 @@ const PHASE_BYTES: usize = 1;
 const OUTCOME_BYTES: usize = 1;
 const EVIDENCE_FLAG_BYTES: usize = 1;
 const TIMESTAMP_BYTES: usize = 16;
-const SIGNATURE_BYTES: usize = 64;
+const SIGNATURE_BYTES: usize = crate::crypto::SIGNATURE_LENGTH;
 
 #[derive(
     Serialize, Deserialize, BorshSerialize, BorshDeserialize, Debug, Clone, Copy, PartialEq, Eq,
@@ -202,6 +202,8 @@ impl EncounterRecord {
 
     pub fn update_hash(&self, hasher: &mut ProtocolHasher) {
         self.body.update_hash(hasher);
+        // Randomized ML-DSA proofs authenticate an encounter without changing its identity.
+        #[cfg(not(feature = "post-quantum"))]
         hasher.update(self.signature.as_ref());
     }
 }

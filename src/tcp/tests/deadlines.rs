@@ -140,12 +140,16 @@ async fn cancelled_backpressured_write_closes_the_incomplete_exchange() {
             "whole request must not have reached the peer"
         );
     });
-    let mut connection = TcpConnection::connect(service.socket_addr())
+    let stream = TcpStream::connect(service.socket_addr())
         .await
         .expect("connect");
-    socket2::SockRef::from(connection.stream.as_ref().expect("connected"))
+    configure_tcp_stream(&stream).expect("configure TCP stream");
+    socket2::SockRef::from(&stream)
         .set_send_buffer_size(4096)
         .expect("bounded send queue");
+    let mut connection = TcpConnection {
+        stream: Some(Box::new(stream)),
+    };
     let request = WireRequest::Application(ApplicationRequest::new(
         "test/write-pressure",
         vec![7_u8; 4 * 1024 * 1024],

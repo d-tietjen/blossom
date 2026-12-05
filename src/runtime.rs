@@ -25,7 +25,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -366,6 +366,7 @@ struct RuntimeInner {
     consensus_parameters: ConsensusParameters,
     consensus_node_removal_policy: ConsensusNodeRemovalPolicy,
     snapshot_path: Option<PathBuf>,
+    snapshot_write_lock: Mutex<()>,
     durable_block_store: Option<DurableBlockStore>,
     trusted_epoch_log: Option<TrustedEpochLog>,
     trusted_transition_lock: Mutex<()>,

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fast_telemetry::Counter;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 
@@ -181,6 +182,44 @@ impl TcpNode {
                         None,
                     );
                     log::error!("connection failed: {err}");
+                }
+            });
+        }
+    }
+
+    /// Serves validator traffic after mutual authentication and pin validation.
+    #[cfg(feature = "post-quantum")]
+    pub async fn serve_with_peer_tls(
+        self,
+        listener: TcpListener,
+        tls: Arc<crate::peer_tls::PeerTls>,
+    ) -> Result<()> {
+        let capacity = Arc::new(tokio::sync::Semaphore::new(128));
+        loop {
+            let (stream, _) = listener
+                .accept()
+                .await
+                .map_err(|error| BlossomError::Io(error.to_string()))?;
+            let Ok(permit) = capacity.clone().try_acquire_owned() else {
+                continue;
+            };
+            let node = self.clone();
+            let tls = tls.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                let result = async {
+                    configure_tcp_stream(&stream)?;
+                    let stream = tokio::time::timeout(Duration::from_secs(5), tls.accept(stream))
+                        .await
+                        .map_err(|_| {
+                            BlossomError::Io("validator TLS handshake timed out".into())
+                        })??;
+                    node.serve_stream(stream, Some(Duration::from_secs(60)))
+                        .await
+                }
+                .await;
+                if let Err(error) = result {
+                    log::debug!("validator TLS connection ended: {error}");
                 }
             });
         }
@@ -677,9 +716,19 @@ impl TcpNode {
         Ok(BroadcastReport { receipts })
     }
 
-    pub async fn handle_connection(&self, mut stream: TcpStream) -> Result<()> {
+    pub async fn handle_connection(&self, stream: TcpStream) -> Result<()> {
         configure_tcp_stream(&stream)?;
-        while let Some(request) = read_wire_request_frame_optional(&mut stream).await? {
+        self.serve_stream(stream, None).await
+    }
+
+    async fn serve_stream(
+        &self,
+        mut stream: impl AsyncRead + AsyncWrite + Unpin,
+        deadline: Option<Duration>,
+    ) -> Result<()> {
+        while let Some(request) =
+            with_stream_deadline(deadline, read_wire_request_frame_optional(&mut stream)).await?
+        {
             let started = Instant::now();
             let result = self.handle_request_frame(request).await;
             if let Some(metrics) = &self.metrics {
@@ -689,7 +738,7 @@ impl TcpNode {
                 Ok(response) => response,
                 Err(err) => WireResponse::Error(err.to_string()),
             };
-            write_wire_response(&mut stream, &response).await?;
+            with_stream_deadline(deadline, write_wire_response(&mut stream, &response)).await?;
         }
         Ok(())
     }
@@ -1105,6 +1154,21 @@ fn unknown_epoch_group(last_epoch: HashType) -> BlossomError {
     BlossomError::WireProtocol(format!("no consensus group is tracking epoch {last_epoch}"))
 }
 
+async fn with_stream_deadline<T>(
+    deadline: Option<Duration>,
+    operation: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    match deadline {
+        Some(deadline) => tokio::time::timeout(deadline, operation)
+            .await
+            .map_err(|_| BlossomError::Io("validator stream timed out".into()))?,
+        None => operation.await,
+    }
+}
+
+trait PeerStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> PeerStream for T {}
+
 /// Default whole-request budget for service clients and one-shot TCP helpers.
 pub const DEFAULT_TCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -1113,7 +1177,7 @@ pub const DEFAULT_TCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// must reconnect rather than reuse a partial or late response.
 pub struct TcpConnection {
     /// Present only between successful, fully framed request/response exchanges.
-    stream: Option<TcpStream>,
+    stream: Option<Box<dyn PeerStream>>,
 }
 
 impl TcpConnection {
@@ -1123,7 +1187,22 @@ impl TcpConnection {
             .map_err(|err| BlossomError::Io(err.to_string()))?;
         configure_tcp_stream(&stream)?;
         Ok(Self {
-            stream: Some(stream),
+            stream: Some(Box::new(stream)),
+        })
+    }
+
+    #[cfg(feature = "post-quantum")]
+    pub(crate) async fn connect_peer(
+        service: &Service,
+        tls: &crate::peer_tls::PeerTls,
+    ) -> Result<Self> {
+        let socket = TcpStream::connect(service.socket_addr())
+            .await
+            .map_err(|error| BlossomError::Io(error.to_string()))?;
+        configure_tcp_stream(&socket)?;
+        let stream = tls.connect(service, socket).await?;
+        Ok(Self {
+            stream: Some(Box::new(stream)),
         })
     }
 
@@ -1159,7 +1238,7 @@ impl TcpConnection {
     }
 
     /// Move ownership into the request future so dropping it closes the socket.
-    fn take_stream(&mut self) -> Result<TcpStream> {
+    fn take_stream(&mut self) -> Result<Box<dyn PeerStream>> {
         self.stream.take().ok_or_else(|| {
             BlossomError::Io(
                 "TCP connection closed after an interrupted exchange; reconnect required".into(),
