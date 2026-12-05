@@ -110,6 +110,7 @@ mod messages;
 mod multi_group;
 mod recovery;
 mod snapshot;
+mod verified_vote;
 
 pub use multi_group::MultiGroupRuntime;
 
@@ -149,6 +150,7 @@ pub struct RuntimeConfig {
     /// from verified snapshots so enabling trusted durability cannot alter the
     /// trustless protocol.
     pub trusted_epoch_log_path: Option<PathBuf>,
+    verified_vote_log_path: Option<PathBuf>,
     membership_lease_watermarks: BTreeMap<MembershipLeaseChallenge, MembershipLeaseWatermark>,
 }
 
@@ -170,6 +172,7 @@ impl RuntimeConfig {
             snapshot_path: None,
             block_store_path: None,
             trusted_epoch_log_path: None,
+            verified_vote_log_path: None,
             membership_lease_watermarks: BTreeMap::new(),
         }
     }
@@ -273,6 +276,7 @@ impl RuntimeConfig {
             snapshot_path: None,
             block_store_path: None,
             trusted_epoch_log_path: None,
+            verified_vote_log_path: None,
             membership_lease_watermarks,
         })
     }
@@ -292,6 +296,13 @@ impl RuntimeConfig {
     /// Enables crash-safe trusted confirmation and epoch storage at `path`.
     pub fn with_trusted_epoch_log_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.trusted_epoch_log_path = Some(path.into());
+        self
+    }
+
+    /// Persists the exact local round-zero dispatch and finality vote before sending either.
+    /// Preserve both records when recovering a validator with its existing key.
+    pub fn with_verified_vote_log_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.verified_vote_log_path = Some(path.into());
         self
     }
 
@@ -367,6 +378,7 @@ struct RuntimeInner {
     consensus_node_removal_policy: ConsensusNodeRemovalPolicy,
     snapshot_path: Option<PathBuf>,
     snapshot_write_lock: Mutex<()>,
+    verified_vote_log: Option<Mutex<verified_vote::VerifiedVoteLog>>,
     durable_block_store: Option<DurableBlockStore>,
     trusted_epoch_log: Option<TrustedEpochLog>,
     trusted_transition_lock: Mutex<()>,

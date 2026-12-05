@@ -3,6 +3,8 @@
 use std::fmt;
 use std::ops::Deref;
 use std::sync::Arc;
+#[cfg(feature = "post-quantum")]
+use std::sync::OnceLock;
 
 use borsh::{BorshDeserialize, BorshSerialize};
 #[cfg(not(feature = "post-quantum"))]
@@ -12,6 +14,8 @@ use ed25519_dalek::{
     verify_batch as dalek_verify_batch,
 };
 use rand_core::{OsRng, RngCore};
+#[cfg(feature = "post-quantum")]
+use rayon::prelude::*;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 #[cfg(not(feature = "post-quantum"))]
 use sha2::Sha512;
@@ -274,6 +278,13 @@ impl Signature {
     }
 }
 
+#[cfg(feature = "post-quantum")]
+pub(crate) const PARALLEL_VERIFICATION_THRESHOLD: usize = 12;
+
+/// Verifies corresponding messages, signatures, and public keys.
+///
+/// Large ML-DSA batches share a bounded pool and report the first failure in
+/// input order. Small batches verify inline.
 pub fn verify_batch(
     messages: &[&[u8]],
     signatures: &[Signature],
@@ -287,11 +298,14 @@ pub fn verify_batch(
     }
 
     #[cfg(feature = "post-quantum")]
-    return messages
-        .iter()
-        .zip(signatures)
-        .zip(public_keys)
-        .try_for_each(|((message, signature), key)| signature.verify(message, key));
+    {
+        if messages.len() >= PARALLEL_VERIFICATION_THRESHOLD
+            && let Some(pool) = ml_dsa_verification_pool()
+        {
+            return verify_ml_dsa_parallel(pool, messages, signatures, public_keys);
+        }
+        verify_ml_dsa_slice(messages, signatures, public_keys)
+    }
 
     #[cfg(not(feature = "post-quantum"))]
     {
@@ -306,6 +320,58 @@ pub fn verify_batch(
         dalek_verify_batch(messages, &signatures, &verifying_keys)
             .map_err(|_| BlossomError::SignatureError)
     }
+}
+
+#[cfg(feature = "post-quantum")]
+fn ml_dsa_verification_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |count| count.get())
+            .min(8);
+        if workers < 2 {
+            return None;
+        }
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .thread_name(|worker| format!("blossom-ml-dsa-{worker}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
+#[cfg(feature = "post-quantum")]
+fn verify_ml_dsa_slice(
+    messages: &[&[u8]],
+    signatures: &[Signature],
+    public_keys: &[PubKey],
+) -> Result<()> {
+    messages
+        .iter()
+        .zip(signatures)
+        .zip(public_keys)
+        .try_for_each(|((message, signature), key)| signature.verify(message, key))
+}
+
+#[cfg(feature = "post-quantum")]
+fn verify_ml_dsa_parallel(
+    pool: &rayon::ThreadPool,
+    messages: &[&[u8]],
+    signatures: &[Signature],
+    public_keys: &[PubKey],
+) -> Result<()> {
+    let chunk_size = messages.len().div_ceil(pool.current_num_threads()).max(4);
+    pool.install(|| {
+        messages
+            .par_chunks(chunk_size)
+            .zip(signatures.par_chunks(chunk_size))
+            .zip(public_keys.par_chunks(chunk_size))
+            .find_map_first(|((messages, signatures), keys)| {
+                verify_ml_dsa_slice(messages, signatures, keys).err()
+            })
+            .map_or(Ok(()), Err)
+    })
 }
 
 fn validate_public_key(public_key: &PubKey) -> Result<()> {
@@ -506,6 +572,41 @@ mod tests {
         let mut bad = signatures.clone();
         bad[0] = signatures[1].clone();
         assert!(verify_batch(&messages, &bad, &public_keys).is_err());
+    }
+
+    #[cfg(feature = "post-quantum")]
+    #[test]
+    fn ml_dsa_parallel_batch_preserves_the_first_failure() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let signer = Keypair::from_secret(SecKey([42; 32])).signer();
+        let inputs: Vec<_> = (0..36).map(|seed| [seed; 32]).collect();
+        let mut messages: Vec<_> = inputs.iter().map(|input| input.as_slice()).collect();
+        let signatures: Vec<_> = messages
+            .iter()
+            .map(|message| signer.sign(message))
+            .collect();
+        let mut keys = vec![signer.public_key(); messages.len()];
+        assert_eq!(verify_batch(&messages, &signatures, &keys), Ok(()));
+        assert_eq!(
+            verify_ml_dsa_parallel(&pool, &messages, &signatures, &keys),
+            Ok(())
+        );
+
+        messages[3] = b"incorrect message";
+        keys[30] = PubKey::default();
+        assert_eq!(
+            verify_ml_dsa_parallel(&pool, &messages, &signatures, &keys),
+            Err(BlossomError::SignatureError)
+        );
+
+        keys[1] = PubKey::default();
+        assert_eq!(
+            verify_ml_dsa_parallel(&pool, &messages, &signatures, &keys),
+            Err(BlossomError::InvalidPublicKey)
+        );
     }
 
     #[test]

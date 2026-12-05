@@ -2,7 +2,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use fast_telemetry::Counter;
@@ -18,7 +18,7 @@ use crate::group::ConsensusGroupId;
 use crate::hash::HashType;
 use crate::messages::Msg;
 use crate::overlay::{BroadcastReceipt, BroadcastReport};
-use crate::runtime::{MultiGroupRuntime, NodeRuntime};
+use crate::runtime::{EpochTarget, MultiGroupRuntime, NodeRuntime};
 use crate::service_client::TcpServiceClient;
 use crate::wire::{
     AddressBookUpdate, ApplicationRequest, ApplicationResponse, EncodedFrame, NodeHealth, NodePong,
@@ -41,6 +41,28 @@ pub struct TcpNode {
     metrics: Option<TcpNodeMetrics>,
     application_handler: Option<ApplicationHandler>,
     driver_notify: Arc<Notify>,
+    verified_dispatch_grace: Option<Arc<VerifiedDispatchGrace>>,
+}
+
+struct VerifiedDispatchGrace {
+    delay: Duration,
+    waiting: Mutex<Option<(EpochTarget, Instant)>>,
+}
+
+impl VerifiedDispatchGrace {
+    fn elapsed(&self, target: &EpochTarget) -> Result<bool> {
+        let mut waiting = self
+            .waiting
+            .lock()
+            .map_err(|_| BlossomError::Io("verified dispatch grace lock poisoned".into()))?;
+        if let Some((current, started)) = waiting.as_ref()
+            && current == target
+        {
+            return Ok(started.elapsed() >= self.delay);
+        }
+        *waiting = Some((target.clone(), Instant::now()));
+        Ok(false)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +145,7 @@ impl TcpNode {
             metrics: None,
             application_handler: None,
             driver_notify: Arc::new(Notify::new()),
+            verified_dispatch_grace: None,
         }
     }
 
@@ -133,6 +156,7 @@ impl TcpNode {
             metrics: None,
             application_handler: None,
             driver_notify: Arc::new(Notify::new()),
+            verified_dispatch_grace: None,
         }
     }
 
@@ -143,6 +167,7 @@ impl TcpNode {
             metrics: Some(metrics),
             application_handler: None,
             driver_notify: Arc::new(Notify::new()),
+            verified_dispatch_grace: None,
         }
     }
 
@@ -156,7 +181,19 @@ impl TcpNode {
             metrics: None,
             application_handler: Some(Arc::new(handler)),
             driver_notify: Arc::new(Notify::new()),
+            verified_dispatch_grace: None,
         }
+    }
+
+    /// Lets a single-round verified quorum try to certify the block set it
+    /// shares after waiting for missing dispatches. Requires the verified vote
+    /// log. All signed verification, proposal, and certificate checks apply.
+    pub fn with_verified_dispatch_grace(mut self, delay: Duration) -> Self {
+        self.verified_dispatch_grace = Some(Arc::new(VerifiedDispatchGrace {
+            delay,
+            waiting: Mutex::new(None),
+        }));
+        self
     }
 
     pub fn metrics(&self) -> Option<TcpNodeMetricsSnapshot> {
@@ -345,6 +382,20 @@ impl TcpNode {
                 config.max_round
             )));
         }
+        let grace = match &self.verified_dispatch_grace {
+            Some(grace)
+                if self.runtime.trust_mode() == crate::TrustMode::Verified
+                    && round == 0
+                    && self.runtime.is_final_consensus_round(round)? =>
+            {
+                Some(grace)
+            }
+            _ => None,
+        };
+        let allow_omissions = grace
+            .map(|grace| grace.elapsed(&drive_target))
+            .transpose()?
+            .unwrap_or(false);
         for message in self.runtime.drain_buffered_current_round_messages()? {
             self.runtime.receive_message(message)?;
         }
@@ -359,8 +410,10 @@ impl TcpNode {
                 .await?;
             if report.failed() != 0 {
                 self.runtime.schedule_dispatch_retry(round, blocks_hash)?;
-                tick.dispatch_broadcasts += 1;
-                return Ok(tick);
+                if grace.is_none() {
+                    tick.dispatch_broadcasts += 1;
+                    return Ok(tick);
+                }
             }
             tick.dispatch_broadcasts += 1;
         }
@@ -384,7 +437,10 @@ impl TcpNode {
         if self.runtime.next_epoch_target()? != drive_target {
             return Ok(tick);
         }
-        if let Some(verification) = self.runtime.try_produce_verification(round)? {
+        if let Some(verification) = self
+            .runtime
+            .try_produce_verification_after_dispatch(round, allow_omissions)?
+        {
             let blocks_hash = verification.body.blocks_hash;
             let report = self
                 .broadcast_round_message(round, Msg::Verification(verification))

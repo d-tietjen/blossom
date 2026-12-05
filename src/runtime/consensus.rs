@@ -566,6 +566,14 @@ impl NodeRuntime {
 
     /// Produces this node's verification when the requested round is ready.
     pub fn try_produce_verification(&self, round: u8) -> Result<Option<Verification>> {
+        self.try_produce_verification_after_dispatch(round, false)
+    }
+
+    pub(crate) fn try_produce_verification_after_dispatch(
+        &self,
+        round: u8,
+        allow_omissions: bool,
+    ) -> Result<Option<Verification>> {
         self.ensure_consensus_mode("produce verification")?;
         let _trusted_transition = self.inner.trusted_epoch_log.as_ref().map(|_| {
             self.inner
@@ -682,7 +690,11 @@ impl NodeRuntime {
                     (body, Some(blocks), Some(round_id))
                 }
             } else {
-                if !quorum.has_complete_dispatch_set() {
+                if !(quorum.has_complete_dispatch_set()
+                    || allow_omissions
+                        && self.inner.verified_vote_log.is_some()
+                        && quorum.has_dispatch_supermajority())
+                {
                     return Ok(None);
                 }
                 quorum.verify();
@@ -1074,7 +1086,7 @@ impl NodeRuntime {
                 epoch_signature,
             }
         };
-        let message = Commit {
+        let mut message = Commit {
             header: self.signed_header_for_body(
                 &self_node,
                 &target,
@@ -1104,6 +1116,15 @@ impl NodeRuntime {
                 }
             }
             validate_commit_epoch_share(&state, &message)?;
+            if message.body.epoch_hash.is_some()
+                && let Some(log) = &self.inner.verified_vote_log
+            {
+                let mut log = log.lock().map_err(verified_vote::lock_error)?;
+                let Some(locked) = log.reserve(message)? else {
+                    return Ok(None);
+                };
+                message = locked;
+            }
             let quorum = state.get_mut_quorum(&target.last_epoch, target.nonce, round);
             quorum.local_commit = Some(message.clone());
             record_commit_vote(quorum, message.clone(), required_signatures);
@@ -1136,10 +1157,21 @@ impl NodeRuntime {
             return Ok(None);
         }
         let target = self.next_epoch_target()?;
-        let state = self.inner.state.read().expect("state lock poisoned");
-        Ok(state
+        let commit = self
+            .inner
+            .state
+            .read()
+            .expect("state lock poisoned")
             .get_quorum(&target.last_epoch, target.nonce, round)
-            .and_then(|quorum| quorum.local_commit.clone()))
+            .and_then(|quorum| quorum.local_commit.clone());
+        if let Some(commit) = commit {
+            return Ok(Some(commit));
+        }
+        let Some(log) = &self.inner.verified_vote_log else {
+            return Ok(None);
+        };
+        let log = log.lock().map_err(verified_vote::lock_error)?;
+        Ok(log.vote_for(&target, round))
     }
 
     /// Reports whether `round` is the global-certificate round for the current
@@ -1390,7 +1422,14 @@ impl NodeRuntime {
                         quorum.dispatch_status == Some(true) || quorum.local_dispatch.is_some()
                     })
                 });
-            if local_dispatch_is_sealed {
+            let durable_dispatch_is_sealed = if let Some(log) = &self.inner.verified_vote_log {
+                log.lock()
+                    .map_err(verified_vote::lock_error)?
+                    .blocks_submission(target.nonce)
+            } else {
+                false
+            };
+            if local_dispatch_is_sealed || durable_dispatch_is_sealed {
                 return Err(BlossomError::DuplicateBlock);
             }
             if block.body.last_epoch != target.last_epoch {
@@ -1471,6 +1510,20 @@ impl NodeRuntime {
             .and_then(|quorum| quorum.local_dispatch.clone())
         {
             return Ok(dispatch);
+        }
+        if round == 0
+            && let Some(log) = &self.inner.verified_vote_log
+        {
+            let durable = log
+                .lock()
+                .map_err(verified_vote::lock_error)?
+                .sealed_dispatch(&target)?
+                .cloned();
+            if let Some(dispatch) = durable {
+                self.verify_dispatch_payload(&dispatch.header, &dispatch.body)?;
+                self.install_local_dispatch(&target, &dispatch)?;
+                return Ok(dispatch);
+            }
         }
         let span = self.start_telemetry_span(self.target_telemetry_meta(
             "dispatch",
@@ -1588,13 +1641,8 @@ impl NodeRuntime {
                 )?,
             };
 
-            let mut state = self.inner.state.write().expect("state lock poisoned");
-            let quorum = state.get_mut_quorum(&target.last_epoch, target.nonce, round);
-            quorum.dispatch_status = Some(true);
-            record_verified_dispatch_blocks(quorum, body.blocks.clone());
             let dispatch = Dispatch { header, body };
-            quorum.local_dispatch = Some(dispatch.clone());
-            quorum.dispatch_retry = false;
+            self.install_local_dispatch(&target, &dispatch)?;
             if expected_accepted_hash.is_some() {
                 self.inner
                     .accepted_local_blocks
@@ -1606,5 +1654,31 @@ impl NodeRuntime {
         })();
         self.finish_telemetry_span(span, &result);
         result
+    }
+
+    fn install_local_dispatch(&self, target: &EpochTarget, dispatch: &Dispatch) -> Result<()> {
+        let mut state = self.inner.state.write().expect("state lock poisoned");
+        let previous = state
+            .epochchain
+            .epochchain
+            .last()
+            .ok_or(BlossomError::EmptyEpochChain)?;
+        if previous.hash != target.last_epoch || previous.body.nonce.new_next() != target.nonce {
+            return Err(BlossomError::InvalidEpochNonce);
+        }
+        let round = dispatch.header.round;
+        if round == 0
+            && let Some(log) = &self.inner.verified_vote_log
+        {
+            log.lock()
+                .map_err(verified_vote::lock_error)?
+                .seal_dispatch(target, dispatch)?;
+        }
+        let quorum = state.get_mut_quorum(&target.last_epoch, target.nonce, round);
+        quorum.dispatch_status = Some(true);
+        record_verified_dispatch_blocks(quorum, dispatch.body.blocks.clone());
+        quorum.local_dispatch = Some(dispatch.clone());
+        quorum.dispatch_retry = false;
+        Ok(())
     }
 }

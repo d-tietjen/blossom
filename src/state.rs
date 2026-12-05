@@ -611,6 +611,27 @@ impl Epoch {
             return Err(BlossomError::FailedConsensus);
         }
         let message = self.hash.to_bytes();
+        #[cfg(feature = "post-quantum")]
+        if self.signatures.len() >= crate::crypto::PARALLEL_VERIFICATION_THRESHOLD {
+            let (signatures, keys): (Vec<_>, Vec<_>) = self
+                .signatures
+                .iter()
+                .map_while(|(index, signature)| {
+                    previous
+                        .body
+                        .verifiers
+                        .get_key_from_index(*index)
+                        .map(|key| (signature.clone(), *key))
+                })
+                .unzip();
+            let messages = vec![message.as_ref(); signatures.len()];
+            crate::crypto::verify_batch(&messages, &signatures, &keys)?;
+            if signatures.len() != self.signatures.len() {
+                return Err(BlossomError::UnknownSender);
+            }
+            return Ok(());
+        }
+
         for (index, signature) in &self.signatures {
             let public_key = previous
                 .body
@@ -1224,6 +1245,10 @@ impl TempQuorum {
     /// Returns true once enough trusted members have dispatched to preserve
     /// quorum intersection even if the remaining members are inactive.
     pub fn has_trusted_dispatch_quorum(&self) -> bool {
+        self.has_dispatch_supermajority()
+    }
+
+    pub(crate) fn has_dispatch_supermajority(&self) -> bool {
         let members = self.msg_matrix.quorum_nodes.len();
         self.dispatch_status == Some(true)
             && self.received_dispatches.len().saturating_add(1) >= supermajority_count(members)

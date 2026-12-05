@@ -40,7 +40,12 @@ fn signatures(c: &mut Criterion) {
         });
     }
 
-    for size in [6, 36] {
+    #[cfg(feature = "post-quantum")]
+    let batch_sizes = [6, 36, 144];
+    #[cfg(not(feature = "post-quantum"))]
+    let batch_sizes = [6, 36];
+
+    for size in batch_sizes {
         let keys = (1..=size).map(|i| Keypair::from_secret(SecKey([i; 32])));
         let inputs: Vec<_> = (1..=size).map(|i| [i; 32]).collect();
         let messages: Vec<_> = inputs.iter().map(|input| &input[..]).collect();

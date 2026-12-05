@@ -42,7 +42,7 @@ fair-block-ordering = []
 filtered-transactions = []
 high-availability = ["active-active", "dep:hmac"]
 insecure-fast-hash = ["dep:xxhash-rust"]
-post-quantum = ["dep:aws-lc-rs", "borsh/rc", "dep:rustls", "dep:tokio-rustls"]
+post-quantum = ["dep:aws-lc-rs", "borsh/rc", "dep:rayon", "dep:rustls", "dep:tokio-rustls"]
 telemetry = ["fast-telemetry/macros", "fast-telemetry/runtime"]
 eden-logger = ["dep:eden_logger"]
 observability = ["telemetry", "eden-logger"]
@@ -68,6 +68,7 @@ itoa = "1.0.15"
 log = "0.4.28"
 openraft = { version = "=0.9.25", features = ["serde", "storage-v2"], optional = true }
 rand_core = { version = "0.6.4", features = ["getrandom"] }
+rayon = { version = "=1.12.0", optional = true }
 rs_merkle = "1.5.0"
 rustls = { version = "=0.23.48", default-features = false, features = ["std", "aws_lc_rs"], optional = true }
 serde = { version = "1.0.228", features = ["derive"] }

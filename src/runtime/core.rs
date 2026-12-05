@@ -166,6 +166,22 @@ impl NodeRuntime {
             }
             None => None,
         };
+        let verified_vote_log = config
+            .verified_vote_log_path
+            .map(|path| {
+                if config.trust_mode != TrustMode::Verified || config.mode != RuntimeMode::Consensus
+                {
+                    return Err(BlossomError::InvalidConfiguration(
+                        "verified vote log requires a verified consensus runtime".into(),
+                    ));
+                }
+                if signer.is_none() {
+                    return Err(BlossomError::MissingSecretKey);
+                }
+                verified_vote::VerifiedVoteLog::open(path, group_id, state.self_node.public_key())
+                    .map(Mutex::new)
+            })
+            .transpose()?;
         let durable_block_store = config
             .block_store_path
             .map(DurableBlockStore::open)
@@ -225,6 +241,7 @@ impl NodeRuntime {
                 consensus_node_removal_policy: config.consensus_node_removal_policy,
                 snapshot_path: config.snapshot_path,
                 snapshot_write_lock: Mutex::new(()),
+                verified_vote_log,
                 durable_block_store,
                 trusted_epoch_log,
                 trusted_transition_lock: Mutex::new(()),

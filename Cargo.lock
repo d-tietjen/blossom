@@ -231,6 +231,7 @@ dependencies = [
  "log",
  "openraft",
  "rand_core 0.6.4",
+ "rayon",
  "rs_merkle",
  "rustls",
  "serde",
