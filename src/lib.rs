@@ -200,7 +200,9 @@ pub use block::{
 };
 pub use block_store::{BlockHandle, BlockIndex, BlockRecord, DurableBlockStore};
 pub use blossom::*;
-pub use crypto::{Keypair, PubKey, SecKey, SecretSigner, Signature, verify_batch};
+pub use crypto::{
+    Keypair, PubKey, SecKey, SecretSigner, Signature, verify_batch, verify_signature_checks,
+};
 pub use encounter::{
     ENCOUNTER_RECORD_DOMAIN, ENCOUNTER_RECORD_ENCODED_LEN, EncounterOutcome, EncounterPhase,
     EncounterRecord, EncounterRecordBody,

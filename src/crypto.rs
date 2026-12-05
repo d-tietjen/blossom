@@ -281,6 +281,44 @@ impl Signature {
 #[cfg(feature = "post-quantum")]
 pub(crate) const PARALLEL_VERIFICATION_THRESHOLD: usize = 12;
 
+/// Checks each input and returns its result in input order.
+///
+/// With post-quantum verification enabled, large batches use the same bounded
+/// worker pool as [`verify_batch`]. The callback must perform independent
+/// verification without applying state changes. Small batches check as the
+/// returned iterator is consumed.
+pub fn verify_signature_checks<T: Send, E: Send>(
+    inputs: impl ExactSizeIterator<Item = T>,
+    verify: impl Fn(&T) -> std::result::Result<(), E> + Sync,
+) -> impl Iterator<Item = (T, std::result::Result<(), E>)> {
+    let check = move |input| {
+        let result = verify(&input);
+        (input, result)
+    };
+
+    #[cfg(feature = "post-quantum")]
+    let mut inputs = inputs;
+    #[cfg(feature = "post-quantum")]
+    let completed = if inputs.len() >= PARALLEL_VERIFICATION_THRESHOLD
+        && let Some(pool) = ml_dsa_verification_pool()
+    {
+        let batch: Vec<_> = inputs.by_ref().collect();
+        pool.install(|| {
+            batch
+                .into_par_iter()
+                .with_min_len(4)
+                .map(&check)
+                .collect::<Vec<_>>()
+        })
+    } else {
+        Vec::new()
+    };
+    #[cfg(not(feature = "post-quantum"))]
+    let completed = Vec::new();
+
+    completed.into_iter().chain(inputs.map(check))
+}
+
 /// Verifies corresponding messages, signatures, and public keys.
 ///
 /// Large ML-DSA batches share a bounded pool and report the first failure in
