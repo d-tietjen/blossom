@@ -197,12 +197,12 @@ impl EncounterRecord {
 
     pub fn append_bytes_to(&self, bytes: &mut Vec<u8>) {
         self.body.append_bytes_to(bytes);
-        bytes.extend_from_slice(&self.signature.0);
+        bytes.extend_from_slice(self.signature.as_ref());
     }
 
     pub fn update_hash(&self, hasher: &mut ProtocolHasher) {
         self.body.update_hash(hasher);
-        hasher.update(self.signature.0);
+        hasher.update(self.signature.as_ref());
     }
 }
 

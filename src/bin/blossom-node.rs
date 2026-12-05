@@ -93,6 +93,9 @@ async fn main() -> MainResult<()> {
     if !restored_from_snapshot {
         config.block_cap = args.block_cap;
     }
+    if cfg!(feature = "post-quantum") && (args.trusted || config.trust_mode.is_trusted()) {
+        return Err(invalid_input("post-quantum nodes require verified consensus").into());
+    }
     if args.trusted && config.trust_mode != TrustMode::Trusted {
         config.trust_mode = TrustMode::Trusted;
     }

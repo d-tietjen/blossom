@@ -150,7 +150,7 @@ fn encounter_records_are_signed_and_hash_committed() {
             .body
             .to_bytes()
             .windows(record.signature.0.len())
-            .any(|window| window == record.signature.0.as_slice())
+            .any(|window| window == record.signature.as_ref())
     );
 
     let without_record_hash = {
@@ -520,7 +520,7 @@ fn signed_block_integrity_rejects_hash_merkle_and_signature_tampering() {
     );
 
     let mut tampered_signature = block;
-    tampered_signature.signature = Signature([7; 64]);
+    tampered_signature.signature = Signature::from_bytes([7; crate::crypto::SIGNATURE_LENGTH]);
     assert_eq!(
         tampered_signature.verify_integrity(),
         Err(crate::error::BlossomError::SignatureError)

@@ -219,10 +219,10 @@ impl SignatureTree {
         let key = blocks.hash();
         match self.0.entry(key) {
             std::collections::btree_map::Entry::Occupied(mut entry) => {
-                entry.get_mut().0.push((*signed_by, *signature));
+                entry.get_mut().0.push((*signed_by, signature.clone()));
             }
             std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert((vec![(*signed_by, *signature)], blocks.clone()));
+                entry.insert((vec![(*signed_by, signature.clone())], blocks.clone()));
             }
         }
     }
@@ -279,7 +279,7 @@ impl SignatureTree {
 
             for (pub_key, signature) in signatures {
                 messages.push(blocks_hash.as_ref());
-                signatures_to_verify.push(*signature);
+                signatures_to_verify.push(signature.clone());
                 public_keys.push(*pub_key);
             }
         }
@@ -414,7 +414,7 @@ impl BlossomBody for DispatchBody {
 impl Dispatch {
     pub fn try_accept_into_state(self, state: &mut LocalState) -> Result<()> {
         let sender = self.header.sender;
-        let identity = (self.header.signature, self.body.blocks_hash);
+        let identity = (self.header.signature.clone(), self.body.blocks_hash);
         let quorum = state.get_mut_quorum(
             &self.header.last_epoch,
             self.header.nonce,
@@ -780,7 +780,7 @@ impl BlossomBody for CommitBody {
             }
             None => hasher.update([0]),
         }
-        match (self.epoch_hash, self.epoch_signature) {
+        match (self.epoch_hash, self.epoch_signature.as_ref()) {
             (Some(epoch_hash), Some(epoch_signature)) => {
                 hasher.update([1]);
                 hasher.update(epoch_hash.as_ref());
@@ -805,7 +805,7 @@ impl BlossomBody for CommitBody {
                 bytes.push(0);
             }
         }
-        match (self.epoch_hash, self.epoch_signature) {
+        match (self.epoch_hash, self.epoch_signature.as_ref()) {
             (Some(epoch_hash), Some(epoch_signature)) => {
                 bytes.push(1);
                 bytes.extend_from_slice(epoch_hash.as_ref());

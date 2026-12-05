@@ -521,28 +521,28 @@ mod tests {
                 .is_err()
         );
 
-        for index in 0..=MAX_REQUESTS_PER_WINDOW {
-            let request = MembershipLeaseRequest::fresh(5_000).expect("lease request");
-            let signed = MembershipLeaseVoteRequest::signed(
-                group_id,
-                view.epoch_hash,
-                view.epoch_nonce,
-                request,
-                &keypairs[0].signer(),
-            )
-            .expect("signed request");
-            let result = service.handle(
-                group_id,
-                MembershipLeaseRpc::Vote(signed)
-                    .into_application_request()
-                    .expect("application request"),
-            );
-            if index < MAX_REQUESTS_PER_WINDOW {
-                assert!(result.is_ok());
-            } else {
-                assert!(result.is_err());
-            }
+        let signed = MembershipLeaseVoteRequest::signed(
+            group_id,
+            view.epoch_hash,
+            view.epoch_nonce,
+            MembershipLeaseRequest::fresh(5_000).expect("lease request"),
+            &keypairs[0].signer(),
+        )
+        .expect("signed request");
+        let request = MembershipLeaseRpc::Vote(signed)
+            .into_application_request()
+            .expect("application request");
+        // Fill the window without timing a loop of cryptographic operations.
+        for _ in 1..MAX_REQUESTS_PER_WINDOW {
+            service
+                .claim_rate_limit(group_id, keypairs[0].public)
+                .expect("request within the rate limit");
         }
+        assert!(service.handle(group_id, request.clone()).is_ok());
+        assert!(matches!(
+            service.handle(group_id, request),
+            Err(BlossomError::ExternalService(message)) if message.contains("rate limited"),
+        ));
     }
 
     #[test]

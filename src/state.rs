@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use borsh::{BorshDeserialize, BorshSerialize};
 use indextreemap::IndexTreeMap;
-#[cfg(not(feature = "insecure-fast-hash"))]
+#[cfg(not(all(feature = "insecure-fast-hash", not(feature = "post-quantum"))))]
 use rs_merkle::{MerkleTree, algorithms::Sha256};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeStruct};
 
@@ -279,7 +279,7 @@ impl LocalState {
             let quorum = current_consensus.quorum.get(&current_round).unwrap();
             for (validator, signature) in &quorum.epoch_signatures {
                 if let Some(index) = last_epoch.body.verifiers.get_index_from_key(validator) {
-                    new_epoch.signatures.insert(index, *signature);
+                    new_epoch.signatures.insert(index, signature.clone());
                 }
             }
             if new_epoch.verify_certificate(&last_epoch).is_err() {
@@ -932,8 +932,8 @@ pub enum PendingDispatch {
 impl PendingDispatch {
     fn sender_and_signature(&self) -> (PubKey, Signature) {
         match self {
-            Self::Decoded(dispatch) => (dispatch.header.sender, dispatch.header.signature),
-            Self::Hot(dispatch) => (dispatch.header.sender, dispatch.header.signature),
+            Self::Decoded(dispatch) => (dispatch.header.sender, dispatch.header.signature.clone()),
+            Self::Hot(dispatch) => (dispatch.header.sender, dispatch.header.signature.clone()),
         }
     }
 
@@ -1134,7 +1134,8 @@ impl TempQuorum {
                         &decoded_dispatch
                     }
                     Err(_) => {
-                        processed_dispatches.insert((raw.header.sender, raw.header.signature), ());
+                        processed_dispatches
+                            .insert((raw.header.sender, raw.header.signature.clone()), ());
                         continue;
                     }
                 },
@@ -1181,7 +1182,10 @@ impl TempQuorum {
                     }
                 }
             }
-            processed_dispatches.insert((dispatch.header.sender, dispatch.header.signature), ());
+            processed_dispatches.insert(
+                (dispatch.header.sender, dispatch.header.signature.clone()),
+                (),
+            );
         }
 
         self.pending_dispatches.retain(|dispatch| {
@@ -1749,7 +1753,7 @@ pub(crate) fn block_merkle_root(blocks: &BTreeMap<HashType, Block>) -> HashType 
     #[cfg(not(feature = "fair-block-ordering"))]
     let leaves = blocks.keys().copied().collect::<Vec<_>>();
 
-    #[cfg(feature = "insecure-fast-hash")]
+    #[cfg(all(feature = "insecure-fast-hash", not(feature = "post-quantum")))]
     {
         if leaves.is_empty() {
             return HashType::default();
@@ -1760,7 +1764,7 @@ pub(crate) fn block_merkle_root(blocks: &BTreeMap<HashType, Block>) -> HashType 
         HashType::hash_slices(leaves.iter().map(AsRef::as_ref))
     }
 
-    #[cfg(not(feature = "insecure-fast-hash"))]
+    #[cfg(not(all(feature = "insecure-fast-hash", not(feature = "post-quantum"))))]
     {
         let leaves = leaves.iter().map(|hash| hash.0).collect::<Vec<_>>();
         HashType::from_byte_hash(

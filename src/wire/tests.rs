@@ -128,7 +128,7 @@ fn ping_request_and_pong_response_round_trip_through_borsh_frame() {
         99,
         b"are-you-there",
     ));
-    let response_frame = EncodedFrame::encode(&response).unwrap();
+    let response_frame = EncodedFrame::encode_wire_response(&response).unwrap();
     let decoded_response =
         decode_wire_response_payload(&response_frame.as_bytes()[FRAME_PREFIX_BYTES..]).unwrap();
 
@@ -403,7 +403,7 @@ fn trusted_hot_dispatch_scan_validates_hashes_without_materializing_blocks() {
 #[test]
 fn wire_decoders_keep_borsh_fallback() {
     let request = WireRequest::NextNonce;
-    let frame = EncodedFrame::encode(&request).unwrap();
+    let frame = EncodedFrame::encode_wire_borsh(&request).unwrap();
 
     let decoded = decode_wire_request_payload(&frame.as_bytes()[FRAME_PREFIX_BYTES..]).unwrap();
 
@@ -430,7 +430,7 @@ fn hot_block_rejects_impossible_transaction_count_before_allocating() {
     let mut payload = Vec::new();
     append_hot_prefix(&mut payload, HOT_REQUEST_SUBMIT_BLOCK);
     payload.extend_from_slice(&[0; 32]); // block hash
-    payload.extend_from_slice(&[0; 64]); // block signature
+    payload.extend_from_slice(&[0; SIGNATURE_LENGTH]); // block signature
     payload.extend_from_slice(valid_public_key(7).as_ref()); // validator
     payload.extend_from_slice(&[0; 32]); // last epoch
     payload.extend_from_slice(&0u64.to_le_bytes());

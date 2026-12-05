@@ -975,7 +975,7 @@ impl NodeRuntime {
                 .iter()
                 .filter_map(|(sender, verification)| {
                     (verification.body.blocks_hash == approved_hash)
-                        .then_some((*sender, verification.header.signature))
+                        .then(|| (*sender, verification.header.signature.clone()))
                 })
                 .take(quorum.verifications.supermajority as usize)
                 .collect::<Vec<_>>();
@@ -1340,6 +1340,17 @@ impl NodeRuntime {
             .epochchain
             .iter()
             .any(|epoch| epoch.hash == *epoch_hash)
+    }
+
+    /// Signs an application block with this node's in-memory key and queues it.
+    pub fn submit_local_block(&self, mut block: Block) -> Result<AcceptedBlock> {
+        let signer = self
+            .inner
+            .signer
+            .as_ref()
+            .ok_or(BlossomError::MissingSecretKey)?;
+        block.sign_with(signer);
+        self.submit_block(block)
     }
 
     /// Validates and queues an application block for local dispatch.

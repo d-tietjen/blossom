@@ -22,6 +22,7 @@ use crate::block::{FilteredDeliveryPolicy, FilteredPayloadView, FilteredTransact
 use crate::blossom::{
     Dispatch, DispatchBody, EchoReDispatch, Header, SignatureTree, SignaturesForHash,
 };
+use crate::crypto::SIGNATURE_LENGTH;
 use crate::crypto::{PubKey, Signature};
 use crate::encounter::{
     ENCOUNTER_RECORD_DOMAIN, ENCOUNTER_RECORD_ENCODED_LEN, EncounterOutcome, EncounterPhase,
@@ -42,7 +43,12 @@ pub const MAX_FRAME_SIZE_ENV: &str = "BLOSSOM_MAX_FRAME_SIZE";
 pub const FRAME_WRITE_CHUNK_BYTES_ENV: &str = "BLOSSOM_FRAME_WRITE_CHUNK_BYTES";
 pub const HOT_WIRE_CODEC_ENV: &str = "BLOSSOM_HOT_WIRE_CODEC";
 const HOT_WIRE_MAGIC: &[u8; 4] = b"BLSM";
+#[cfg(not(feature = "post-quantum"))]
 const HOT_WIRE_VERSION: u8 = 1;
+#[cfg(feature = "post-quantum")]
+const HOT_WIRE_VERSION: u8 = 2;
+#[cfg(feature = "post-quantum")]
+const PQ_BORSH_KIND: u8 = 0;
 const HOT_REQUEST_SUBMIT_BLOCK: u8 = 1;
 const HOT_REQUEST_MESSAGE_DISPATCH: u8 = 2;
 const HOT_REQUEST_SEND_BLOCK: u8 = 3;
@@ -463,7 +469,7 @@ impl EncodedFrame {
         {
             return Ok(frame);
         }
-        Self::encode(value)
+        Self::encode_wire_borsh(value)
     }
 
     pub fn encode_wire_response(value: &WireResponse) -> Result<Self> {
@@ -473,7 +479,21 @@ impl EncodedFrame {
         {
             return Ok(frame);
         }
-        Self::encode(value)
+        Self::encode_wire_borsh(value)
+    }
+
+    fn encode_wire_borsh<T: BorshSerialize>(value: &T) -> Result<Self> {
+        #[cfg(not(feature = "post-quantum"))]
+        return Self::encode(value);
+
+        #[cfg(feature = "post-quantum")]
+        {
+            let mut bytes = vec![0; FRAME_PREFIX_BYTES];
+            append_hot_prefix(&mut bytes, PQ_BORSH_KIND);
+            BorshSerialize::serialize(value, &mut bytes)
+                .map_err(|err| BlossomError::WireProtocol(err.to_string()))?;
+            Self::from_framed_payload(bytes)
+        }
     }
 
     pub fn encode_hot_wire_request(value: &WireRequest) -> Result<Option<Self>> {
@@ -806,25 +826,34 @@ where
         .ok_or_else(|| BlossomError::WireProtocol("frame length overflow".to_string()))
 }
 
+fn framed_wire_borsh_len<T: BorshSerialize>(value: &T) -> Result<usize> {
+    let len = framed_len(value)?;
+    if cfg!(feature = "post-quantum") {
+        checked_sum([len, HOT_WIRE_MAGIC.len(), 2])
+    } else {
+        Ok(len)
+    }
+}
+
 pub fn wire_request_framed_len(value: &WireRequest) -> Result<usize> {
     if !hot_wire_codec_enabled() || !hot_wire_request_is_selected_for_io(value) {
-        return framed_len(value);
+        return framed_wire_borsh_len(value);
     }
 
     match hot_wire_request_framed_len(value)? {
         Some(framed_len) => Ok(framed_len),
-        None => framed_len(value),
+        None => framed_wire_borsh_len(value),
     }
 }
 
 pub fn wire_response_framed_len(value: &WireResponse) -> Result<usize> {
     if !hot_wire_codec_enabled() || !hot_wire_response_is_selected_for_io(value) {
-        return framed_len(value);
+        return framed_wire_borsh_len(value);
     }
 
     match hot_wire_response_framed_len(value)? {
         Some(framed_len) => Ok(framed_len),
-        None => framed_len(value),
+        None => framed_wire_borsh_len(value),
     }
 }
 
@@ -862,6 +891,10 @@ fn hot_wire_response_is_selected_for_io(value: &WireResponse) -> bool {
     matches!(value, WireResponse::Dispatch(_))
 }
 
+fn decode_wire_borsh<T: BorshDeserialize>(bytes: &[u8]) -> Result<T> {
+    borsh::from_slice(bytes).map_err(|err| BlossomError::WireProtocol(err.to_string()))
+}
+
 pub fn decode_wire_request_frame(bytes: Bytes) -> Result<WireRequestFrame> {
     match hot_wire_payload(bytes.as_ref())? {
         Some((kind, payload)) if kind == HOT_REQUEST_MESSAGE_DISPATCH => {
@@ -877,10 +910,17 @@ pub fn decode_wire_request_frame(bytes: Bytes) -> Result<WireRequestFrame> {
 
 pub fn decode_wire_request_payload(bytes: &[u8]) -> Result<WireRequest> {
     let Some((kind, mut payload)) = hot_wire_payload(bytes)? else {
-        return borsh::from_slice(bytes).map_err(|err| BlossomError::WireProtocol(err.to_string()));
+        if cfg!(feature = "post-quantum") {
+            return Err(BlossomError::WireProtocol(
+                "expected a post-quantum Blossom frame".into(),
+            ));
+        }
+        return decode_wire_borsh(bytes);
     };
 
     let request = match kind {
+        #[cfg(feature = "post-quantum")]
+        PQ_BORSH_KIND => return decode_wire_borsh(payload),
         HOT_REQUEST_SUBMIT_BLOCK => WireRequest::SubmitBlock(take_block(&mut payload)?),
         HOT_REQUEST_MESSAGE_DISPATCH => {
             WireRequest::Message(Msg::Dispatch(take_dispatch(&mut payload)?))
@@ -899,10 +939,17 @@ pub fn decode_wire_request_payload(bytes: &[u8]) -> Result<WireRequest> {
 
 pub fn decode_wire_response_payload(bytes: &[u8]) -> Result<WireResponse> {
     let Some((kind, mut payload)) = hot_wire_payload(bytes)? else {
-        return borsh::from_slice(bytes).map_err(|err| BlossomError::WireProtocol(err.to_string()));
+        if cfg!(feature = "post-quantum") {
+            return Err(BlossomError::WireProtocol(
+                "expected a post-quantum Blossom frame".into(),
+            ));
+        }
+        return decode_wire_borsh(bytes);
     };
 
     let response = match kind {
+        #[cfg(feature = "post-quantum")]
+        PQ_BORSH_KIND => return decode_wire_borsh(payload),
         HOT_RESPONSE_DISPATCH => WireResponse::Dispatch(take_dispatch(&mut payload)?),
         HOT_RESPONSE_BLOCK => WireResponse::Block(take_block(&mut payload)?),
         other => {
@@ -1273,7 +1320,7 @@ fn take_hot_dispatch(payload: Bytes) -> Result<HotDispatch> {
 }
 
 fn header_wire_len() -> usize {
-    32 + 32 + 8 + 1 + 64
+    32 + 32 + 8 + 1 + SIGNATURE_LENGTH
 }
 
 fn append_header(bytes: &mut Vec<u8>, header: &Header) {
@@ -1281,7 +1328,7 @@ fn append_header(bytes: &mut Vec<u8>, header: &Header) {
     append_hash(bytes, header.last_epoch);
     append_u64(bytes, header.nonce.value());
     bytes.push(header.round);
-    append_signature(bytes, header.signature);
+    append_signature(bytes, &header.signature);
 }
 
 fn take_header(input: &mut &[u8]) -> Result<Header> {
@@ -1303,7 +1350,7 @@ fn signature_tree_wire_len(tree: &SignatureTree) -> Result<usize> {
                 sum,
                 32,
                 4,
-                checked_mul(signatures.len(), 32 + 64)?,
+                checked_mul(signatures.len(), 32 + SIGNATURE_LENGTH)?,
                 4,
                 checked_mul(blocks.len(), 32)?,
             ])
@@ -1319,7 +1366,7 @@ fn append_signature_tree(bytes: &mut Vec<u8>, tree: &SignatureTree) {
         append_len(bytes, signatures.len());
         for (pubkey, signature) in signatures {
             append_pubkey(bytes, *pubkey);
-            append_signature(bytes, *signature);
+            append_signature(bytes, signature);
         }
         append_len(bytes, blocks.len());
         for hash in blocks.keys() {
@@ -1377,7 +1424,7 @@ fn scan_signature_tree_hash(input: &mut &[u8]) -> Result<HashType> {
 }
 
 fn block_wire_len(block: &Block) -> Result<usize> {
-    checked_sum([32, 64, block_body_wire_len(&block.body)?])
+    checked_sum([32, SIGNATURE_LENGTH, block_body_wire_len(&block.body)?])
 }
 
 fn block_body_wire_len(body: &BlockBody) -> Result<usize> {
@@ -1422,7 +1469,7 @@ fn transaction_wire_len(tx: &Transaction) -> Result<usize> {
 
 fn append_block(bytes: &mut Vec<u8>, block: &Block) {
     append_hash(bytes, block.hash);
-    append_signature(bytes, block.signature);
+    append_signature(bytes, &block.signature);
     append_block_body(bytes, &block.body);
 }
 
@@ -1651,7 +1698,7 @@ fn append_encounter_record(bytes: &mut Vec<u8>, record: &EncounterRecord) {
         }
     }
     append_u128(bytes, record.body.observed_at_micros);
-    append_signature(bytes, record.signature);
+    append_signature(bytes, &record.signature);
 }
 
 fn scan_encounter_record(input: &mut &[u8], hasher: &mut ProtocolHasher) -> Result<()> {
@@ -1945,7 +1992,7 @@ fn append_pubkey(bytes: &mut Vec<u8>, public_key: PubKey) {
     bytes.extend_from_slice(public_key.as_ref());
 }
 
-fn append_signature(bytes: &mut Vec<u8>, signature: Signature) {
+fn append_signature(bytes: &mut Vec<u8>, signature: &Signature) {
     bytes.extend_from_slice(signature.as_ref());
 }
 
@@ -1979,7 +2026,7 @@ fn take_pubkey(input: &mut &[u8]) -> Result<PubKey> {
 }
 
 fn take_signature(input: &mut &[u8]) -> Result<Signature> {
-    Signature::try_from(take_exact(input, 64, "signature")?)
+    Signature::try_from(take_exact(input, SIGNATURE_LENGTH, "signature")?)
 }
 
 fn take_u8(input: &mut &[u8], field: &str) -> Result<u8> {
@@ -2065,6 +2112,23 @@ fn validate_payload_len(len: usize) -> Result<()> {
         return Err(BlossomError::InvalidFrameSize(len));
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "post-quantum"))]
+#[test]
+fn post_quantum_wire_rejects_classical_frames() {
+    let request = WireRequest::Health;
+    let encoded = EncodedFrame::encode_wire_request(&request).unwrap();
+    assert!(matches!(
+        decode_wire_request_payload(&encoded.as_bytes()[FRAME_PREFIX_BYTES..]),
+        Ok(WireRequest::Health),
+    ));
+    assert!(decode_wire_request_payload(&borsh::to_vec(&request).unwrap()).is_err());
+    assert!(decode_wire_request_payload(b"BLSM\x01\x01").is_err());
+    assert_eq!(
+        encoded.framed_len(),
+        wire_request_framed_len(&request).unwrap()
+    );
 }
 
 #[cfg(test)]

@@ -77,3 +77,24 @@ coverage.
 Before public trustless deployment, operators should add deployment-specific key
 management, monitoring, alerting, public-join abuse controls, and multi-host
 soak testing.
+
+
+## Post-quantum consensus
+
+Build every verified validator with the `post-quantum` feature. Use fresh
+ML-DSA-65 identities and a genesis created with that build. The feature
+uses SHA-256 for consensus hashing and version 2 for both TCP frame codecs.
+Use a separate data directory and peer set for this profile.
+
+A validator identity is the domain-separated SHA-256 digest of the encoded
+ML-DSA-65 verification key. The identity stays 32 bytes. Each signature
+carries the 1,952-byte verification key followed by the 3,309-byte
+signature so existing consensus data structures can resolve and verify a
+signature against the registered identity.
+
+To compare the two implementations in the same optimized build profile:
+
+```sh
+cargo bench --locked --bench signatures -- --save-baseline ed25519
+cargo bench --locked --features post-quantum --bench signatures -- --save-baseline ml-dsa-65
+```

@@ -345,7 +345,10 @@ fn trusted_quorum_verify_accepts_unsigned_dispatch_blocks() {
 
 #[test]
 fn pending_dispatch_rejects_duplicate_sender_signature() {
-    let pending = hot_pending_dispatch(valid_public_key(7), Signature([1; 64]));
+    let pending = hot_pending_dispatch(
+        valid_public_key(7),
+        Signature::from_bytes([1; crate::crypto::SIGNATURE_LENGTH]),
+    );
     let raw_len = pending.raw_payload_len().unwrap();
     let mut quorum = TempQuorum::default();
 
@@ -367,8 +370,14 @@ fn pending_dispatch_rejects_duplicate_sender_signature() {
 #[test]
 fn pending_dispatch_enforces_raw_quorum_and_sender_caps() {
     let sender = valid_public_key(8);
-    let first = hot_pending_dispatch(sender, Signature([1; 64]));
-    let second = hot_pending_dispatch(sender, Signature([2; 64]));
+    let first = hot_pending_dispatch(
+        sender,
+        Signature::from_bytes([1; crate::crypto::SIGNATURE_LENGTH]),
+    );
+    let second = hot_pending_dispatch(
+        sender,
+        Signature::from_bytes([2; crate::crypto::SIGNATURE_LENGTH]),
+    );
     let raw_len = first.raw_payload_len().unwrap();
 
     let mut quorum_cap = TempQuorum::default();

@@ -338,7 +338,7 @@ fn receive_message_rejects_unknown_sender_and_bad_signature() {
             last_epoch: target.last_epoch,
             nonce: target.nonce,
             round: 0,
-            signature: crate::Signature([1; 64]),
+            signature: crate::Signature::from_bytes([1; crate::crypto::SIGNATURE_LENGTH]),
         },
         body,
     };

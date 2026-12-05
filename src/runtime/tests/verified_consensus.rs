@@ -139,7 +139,7 @@ fn submit_block_rejects_invalid_hash_and_signature_before_queueing() {
     assert_eq!(runtime.status().unwrap().pending_blocks, 0);
 
     let mut bad_signature = signed_block_for_target(&keypair, &target, b"tx".to_vec());
-    bad_signature.signature = crate::Signature([1; 64]);
+    bad_signature.signature = crate::Signature::from_bytes([1; crate::crypto::SIGNATURE_LENGTH]);
 
     assert_eq!(
         runtime.submit_block(bad_signature),
@@ -1278,7 +1278,7 @@ fn produced_stage_messages_drive_verification_proposal_and_commit() {
         .unwrap();
     assert!(runtime.try_produce_proposal(0).unwrap().is_none());
     runtime
-        .schedule_proposal_retry(0, local_proposal.header.signature)
+        .schedule_proposal_retry(0, local_proposal.header.signature.clone())
         .unwrap();
     let retried_proposal = runtime
         .try_produce_proposal(0)

@@ -42,6 +42,7 @@ fair-block-ordering = []
 filtered-transactions = []
 high-availability = ["active-active", "dep:hmac"]
 insecure-fast-hash = ["dep:xxhash-rust"]
+post-quantum = ["dep:ml-dsa", "borsh/rc"]
 telemetry = ["fast-telemetry/macros", "fast-telemetry/runtime"]
 eden-logger = ["dep:eden_logger"]
 observability = ["telemetry", "eden-logger"]
@@ -64,6 +65,7 @@ hmac = { version = "=0.12.1", optional = true }
 indextreemap = "0.2.0"
 itoa = "1.0.15"
 log = "0.4.28"
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "zeroize"], optional = true }
 openraft = { version = "=0.9.25", features = ["serde", "storage-v2"], optional = true }
 rand_core = { version = "0.6.4", features = ["getrandom"] }
 rs_merkle = "1.5.0"
@@ -85,6 +87,10 @@ tempfile = "3.23"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
+[[bench]]
+name = "signatures"
+harness = false
 
 [[bench]]
 name = "protocol"

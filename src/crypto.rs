@@ -5,18 +5,29 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use borsh::{BorshDeserialize, BorshSerialize};
+#[cfg(not(feature = "post-quantum"))]
 use ed25519_dalek::{
-    PUBLIC_KEY_LENGTH, SECRET_KEY_LENGTH, SIGNATURE_LENGTH, Signature as DalekSignature, Signer,
-    SigningKey, Verifier, VerifyingKey,
+    Signature as DalekSignature, Signer, SigningKey, Verifier, VerifyingKey,
     hazmat::{ExpandedSecretKey, raw_sign},
     verify_batch as dalek_verify_batch,
 };
-use rand_core::OsRng;
+use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+#[cfg(not(feature = "post-quantum"))]
 use sha2::Sha512;
 use zeroize::Zeroize;
 
 use crate::error::{BlossomError, Result};
+
+#[cfg(feature = "post-quantum")]
+mod post_quantum;
+
+const PUBLIC_KEY_LENGTH: usize = 32;
+const SECRET_KEY_LENGTH: usize = 32;
+#[cfg(not(feature = "post-quantum"))]
+pub const SIGNATURE_LENGTH: usize = ed25519_dalek::SIGNATURE_LENGTH;
+#[cfg(feature = "post-quantum")]
+pub const SIGNATURE_LENGTH: usize = post_quantum::SIGNATURE_LENGTH;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Keypair {
@@ -35,13 +46,9 @@ impl fmt::Debug for Keypair {
 
 impl Keypair {
     pub fn generate() -> Self {
-        let mut rng = OsRng;
-        let signing_key = SigningKey::generate(&mut rng);
-        let verifying_key = VerifyingKey::from(&signing_key);
-        Self {
-            public: PubKey(verifying_key.to_bytes()),
-            secret: SecKey(signing_key.to_bytes()),
-        }
+        let mut secret = SecKey([0; SECRET_KEY_LENGTH]);
+        OsRng.fill_bytes(&mut secret.0);
+        Self::from_secret(secret)
     }
 
     pub fn signer(&self) -> SecretSigner {
@@ -49,12 +56,15 @@ impl Keypair {
     }
 
     pub fn from_secret(secret: SecKey) -> Self {
-        let signing_key = SigningKey::from_bytes(secret.as_array());
-        let verifying_key = VerifyingKey::from(&signing_key);
-        Self {
-            public: PubKey(verifying_key.to_bytes()),
-            secret,
-        }
+        #[cfg(not(feature = "post-quantum"))]
+        let public = PubKey(
+            SigningKey::from_bytes(secret.as_array())
+                .verifying_key()
+                .to_bytes(),
+        );
+        #[cfg(feature = "post-quantum")]
+        let public = post_quantum::Signer::new(&secret).public_key();
+        Self { public, secret }
     }
 }
 
@@ -114,7 +124,7 @@ impl TryFrom<&[u8]> for PubKey {
             actual,
         })?;
         let public_key = Self(bytes);
-        validating_key(&public_key)?;
+        validate_public_key(&public_key)?;
         Ok(public_key)
     }
 }
@@ -213,23 +223,49 @@ impl From<&[u8; SECRET_KEY_LENGTH]> for SecKey {
     }
 }
 
+#[cfg(not(feature = "post-quantum"))]
 #[derive(
     BorshSerialize, BorshDeserialize, Debug, Clone, Hash, Eq, PartialEq, Ord, PartialOrd, Copy,
 )]
 pub struct Signature(pub [u8; SIGNATURE_LENGTH]);
 
+#[cfg(feature = "post-quantum")]
+#[derive(BorshSerialize, BorshDeserialize, Debug, Clone, Hash, Eq, PartialEq, Ord, PartialOrd)]
+pub struct Signature(pub Arc<[u8; SIGNATURE_LENGTH]>);
+
 impl Signature {
+    pub fn from_bytes(bytes: [u8; SIGNATURE_LENGTH]) -> Self {
+        #[cfg(feature = "post-quantum")]
+        return Self(Arc::new(bytes));
+
+        #[cfg(not(feature = "post-quantum"))]
+        Self(bytes)
+    }
+
     pub fn sign(message: &[u8], secret_key: &SecKey) -> Self {
-        let signing_key = SigningKey::from_bytes(secret_key.as_array());
-        Self(signing_key.sign(message).to_bytes())
+        #[cfg(feature = "post-quantum")]
+        return SecretSigner::new(secret_key).sign(message);
+
+        #[cfg(not(feature = "post-quantum"))]
+        Self(
+            SigningKey::from_bytes(secret_key.as_array())
+                .sign(message)
+                .to_bytes(),
+        )
     }
 
     pub fn verify(&self, message: &[u8], public_key: &PubKey) -> Result<()> {
-        let verifying_key = validating_key(public_key)?;
-        let signature = DalekSignature::from_bytes(&self.0);
-        verifying_key
-            .verify(message, &signature)
-            .map_err(|_| BlossomError::SignatureError)
+        #[cfg(feature = "post-quantum")]
+        return post_quantum::verify(self, message, public_key);
+
+        #[cfg(not(feature = "post-quantum"))]
+        {
+            let verifying_key = validating_key(public_key)?;
+            let signature = DalekSignature::from_bytes(&self.0);
+            verifying_key
+                .verify(message, &signature)
+                .map_err(|_| BlossomError::SignatureError)
+        }
     }
 
     pub fn try_from_hex(value: &str) -> Result<Self> {
@@ -250,19 +286,37 @@ pub fn verify_batch(
         });
     }
 
-    let verifying_keys = public_keys
+    #[cfg(feature = "post-quantum")]
+    return messages
         .iter()
-        .map(validating_key)
-        .collect::<Result<Vec<_>>>()?;
+        .zip(signatures)
+        .zip(public_keys)
+        .try_for_each(|((message, signature), key)| signature.verify(message, key));
 
-    let signatures = signatures
-        .iter()
-        .map(|signature| DalekSignature::from_bytes(&signature.0))
-        .collect::<Vec<_>>();
-    dalek_verify_batch(messages, &signatures, &verifying_keys)
-        .map_err(|_| BlossomError::SignatureError)
+    #[cfg(not(feature = "post-quantum"))]
+    {
+        let verifying_keys = public_keys
+            .iter()
+            .map(validating_key)
+            .collect::<Result<Vec<_>>>()?;
+        let signatures = signatures
+            .iter()
+            .map(|signature| DalekSignature::from_bytes(&signature.0))
+            .collect::<Vec<_>>();
+        dalek_verify_batch(messages, &signatures, &verifying_keys)
+            .map_err(|_| BlossomError::SignatureError)
+    }
 }
 
+fn validate_public_key(public_key: &PubKey) -> Result<()> {
+    #[cfg(feature = "post-quantum")]
+    return post_quantum::validate_identity(public_key);
+
+    #[cfg(not(feature = "post-quantum"))]
+    validating_key(public_key).map(|_| ())
+}
+
+#[cfg(not(feature = "post-quantum"))]
 fn validating_key(public_key: &PubKey) -> Result<VerifyingKey> {
     let verifying_key = VerifyingKey::from_bytes(public_key.as_array())
         .map_err(|_| BlossomError::InvalidPublicKey)?;
@@ -272,23 +326,39 @@ fn validating_key(public_key: &PubKey) -> Result<VerifyingKey> {
     Ok(verifying_key)
 }
 
+#[derive(Clone)]
 pub struct SecretSigner {
     public_key: PubKey,
+    #[cfg(not(feature = "post-quantum"))]
     verifying_key: VerifyingKey,
+    #[cfg(not(feature = "post-quantum"))]
     expanded_key: Arc<ExpandedSecretKey>,
+    #[cfg(feature = "post-quantum")]
+    signer: Arc<post_quantum::Signer>,
 }
 
 impl SecretSigner {
     pub fn new(secret_key: &SecKey) -> Self {
-        let signing_key = SigningKey::from_bytes(secret_key.as_array());
-        let verifying_key = signing_key.verifying_key();
-        // Keep dalek's hazmat API private and derive this only from the normal seed.
-        let expanded_key = ExpandedSecretKey::from(secret_key.as_array());
-        let public_key = PubKey(verifying_key.to_bytes());
-        Self {
-            public_key,
-            verifying_key,
-            expanded_key: Arc::new(expanded_key),
+        #[cfg(feature = "post-quantum")]
+        {
+            let signer = Arc::new(post_quantum::Signer::new(secret_key));
+            Self {
+                public_key: signer.public_key(),
+                signer,
+            }
+        }
+
+        #[cfg(not(feature = "post-quantum"))]
+        {
+            let signing_key = SigningKey::from_bytes(secret_key.as_array());
+            let verifying_key = signing_key.verifying_key();
+            let expanded_key = ExpandedSecretKey::from(secret_key.as_array());
+            let public_key = PubKey(verifying_key.to_bytes());
+            Self {
+                public_key,
+                verifying_key,
+                expanded_key: Arc::new(expanded_key),
+            }
         }
     }
 
@@ -297,21 +367,15 @@ impl SecretSigner {
     }
 
     pub fn sign(&self, message: &[u8]) -> Signature {
+        #[cfg(feature = "post-quantum")]
+        return self.signer.sign(message);
+
+        #[cfg(not(feature = "post-quantum"))]
         Signature(raw_sign::<Sha512>(&self.expanded_key, message, &self.verifying_key).to_bytes())
     }
 
     pub fn matches_public_key(&self, public_key: &PubKey) -> bool {
         self.public_key == *public_key
-    }
-}
-
-impl Clone for SecretSigner {
-    fn clone(&self) -> Self {
-        Self {
-            public_key: self.public_key,
-            verifying_key: self.verifying_key,
-            expanded_key: Arc::clone(&self.expanded_key),
-        }
     }
 }
 
@@ -325,7 +389,7 @@ impl fmt::Debug for SecretSigner {
 
 impl Default for Signature {
     fn default() -> Self {
-        Self([0; SIGNATURE_LENGTH])
+        Self::from_bytes([0; SIGNATURE_LENGTH])
     }
 }
 
@@ -339,13 +403,13 @@ impl Deref for Signature {
 
 impl AsRef<[u8]> for Signature {
     fn as_ref(&self) -> &[u8] {
-        &self.0
+        &self[..]
     }
 }
 
 impl fmt::Display for Signature {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", hex::encode(self.0))
+        write!(f, "{}", hex::encode(self.as_ref()))
     }
 }
 
@@ -358,7 +422,7 @@ impl TryFrom<&[u8]> for Signature {
             expected: SIGNATURE_LENGTH,
             actual,
         })?;
-        Ok(Self(bytes))
+        Ok(Self::from_bytes(bytes))
     }
 }
 
@@ -438,7 +502,7 @@ mod tests {
         assert!(verify_batch(&messages, &signatures, &public_keys).is_ok());
 
         let mut bad = signatures.clone();
-        bad[0] = signatures[1];
+        bad[0] = signatures[1].clone();
         assert!(verify_batch(&messages, &bad, &public_keys).is_err());
     }
 
@@ -482,7 +546,7 @@ mod tests {
         assert_eq!(
             Signature::try_from(&[1; 8][..]),
             Err(BlossomError::InvalidLength {
-                expected: 64,
+                expected: SIGNATURE_LENGTH,
                 actual: 8
             })
         );

@@ -1142,6 +1142,7 @@ fn validate_commit_epoch_share(state: &LocalState, message: &Commit) -> Result<(
             message
                 .body
                 .epoch_signature
+                .as_ref()
                 .ok_or(BlossomError::FailedConsensus)?
                 .verify(epoch.hash.as_ref(), &message.header.sender)?;
         }

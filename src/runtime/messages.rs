@@ -289,7 +289,7 @@ impl NodeRuntime {
                 let scan = message.scan_trusted()?;
                 let mut state = self.inner.state.write().expect("state lock poisoned");
                 let sender = message.header.sender;
-                let identity = (message.header.signature, scan.blocks_hash);
+                let identity = (message.header.signature.clone(), scan.blocks_hash);
                 let quorum = state.get_mut_quorum(
                     &message.header.last_epoch,
                     message.header.nonce,
@@ -325,7 +325,10 @@ impl NodeRuntime {
             let last_epoch = message.header.last_epoch;
             let nonce = message.header.nonce;
             let round = message.header.round;
-            let identity = (message.header.signature, decoded_message.body.blocks_hash);
+            let identity = (
+                message.header.signature.clone(),
+                decoded_message.body.blocks_hash,
+            );
             let quorum = state.get_mut_quorum(&last_epoch, nonce, round);
             if let Some(recorded) = quorum.received_dispatch_identities.get(&sender) {
                 if *recorded == identity {
@@ -623,7 +626,7 @@ impl NodeRuntime {
                 }
                 if !self.inner.trust_mode.is_trusted() {
                     signature.verify(message.body.epoch_hash.as_ref(), signer)?;
-                    quorum.epoch_signatures.insert(*signer, *signature);
+                    quorum.epoch_signatures.insert(*signer, signature.clone());
                 }
             }
             if distinct.len() < quorum.proposals.supermajority as usize {

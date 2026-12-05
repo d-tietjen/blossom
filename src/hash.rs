@@ -3,13 +3,13 @@
 use borsh::{BorshDeserialize, BorshSerialize};
 use indextreemap::{IndexTreeMap, SharedIndexTreeMap};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-#[cfg(not(feature = "insecure-fast-hash"))]
+#[cfg(not(all(feature = "insecure-fast-hash", not(feature = "post-quantum"))))]
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Deref;
 use std::sync::OnceLock;
-#[cfg(feature = "insecure-fast-hash")]
+#[cfg(all(feature = "insecure-fast-hash", not(feature = "post-quantum")))]
 use xxhash_rust::xxh3::Xxh3;
 
 use crate::error::{BlossomError, Result};
@@ -95,12 +95,12 @@ pub fn protocol_hash_algorithm() -> &'static str {
 }
 
 fn protocol_base_hash_algorithm() -> &'static str {
-    #[cfg(feature = "insecure-fast-hash")]
+    #[cfg(all(feature = "insecure-fast-hash", not(feature = "post-quantum")))]
     {
         XXH3_PROTOCOL_HASH_ALGORITHM
     }
 
-    #[cfg(not(feature = "insecure-fast-hash"))]
+    #[cfg(not(all(feature = "insecure-fast-hash", not(feature = "post-quantum"))))]
     {
         SHA256_PROTOCOL_HASH_ALGORITHM
     }
@@ -381,12 +381,12 @@ pub trait DoHash {
     fn hash(&self) -> HashType;
 }
 
-#[cfg(not(feature = "insecure-fast-hash"))]
+#[cfg(not(all(feature = "insecure-fast-hash", not(feature = "post-quantum"))))]
 pub struct ProtocolHasher {
     inner: Sha256,
 }
 
-#[cfg(not(feature = "insecure-fast-hash"))]
+#[cfg(not(all(feature = "insecure-fast-hash", not(feature = "post-quantum"))))]
 impl ProtocolHasher {
     pub fn new() -> Self {
         Self {
@@ -403,13 +403,13 @@ impl ProtocolHasher {
     }
 }
 
-#[cfg(feature = "insecure-fast-hash")]
+#[cfg(all(feature = "insecure-fast-hash", not(feature = "post-quantum")))]
 pub struct ProtocolHasher {
     primary: Xxh3,
     secondary: Xxh3,
 }
 
-#[cfg(feature = "insecure-fast-hash")]
+#[cfg(all(feature = "insecure-fast-hash", not(feature = "post-quantum")))]
 impl ProtocolHasher {
     pub fn new() -> Self {
         Self {
@@ -473,10 +473,10 @@ mod tests {
     #[test]
     #[cfg(not(feature = "fair-block-ordering"))]
     fn protocol_hash_algorithm_reports_raw_ordering_profile() {
-        #[cfg(feature = "insecure-fast-hash")]
+        #[cfg(all(feature = "insecure-fast-hash", not(feature = "post-quantum")))]
         assert_eq!(protocol_hash_algorithm(), XXH3_PROTOCOL_HASH_ALGORITHM);
 
-        #[cfg(not(feature = "insecure-fast-hash"))]
+        #[cfg(not(all(feature = "insecure-fast-hash", not(feature = "post-quantum"))))]
         assert_eq!(protocol_hash_algorithm(), SHA256_PROTOCOL_HASH_ALGORITHM);
 
         assert_eq!(PROTOCOL_FEATURE_CODES, &[]);
@@ -489,21 +489,27 @@ mod tests {
     #[test]
     #[cfg(feature = "fair-block-ordering")]
     fn protocol_hash_algorithm_reports_fair_ordering_profile() {
-        #[cfg(all(feature = "insecure-fast-hash", feature = "high-availability"))]
+        #[cfg(all(
+            all(feature = "insecure-fast-hash", not(feature = "post-quantum")),
+            feature = "high-availability"
+        ))]
         assert_eq!(
             protocol_hash_algorithm(),
             "xxh3-128x2+fair-block-ordering+high-availability"
         );
-        #[cfg(all(not(feature = "insecure-fast-hash"), feature = "high-availability"))]
+        #[cfg(all(
+            not(all(feature = "insecure-fast-hash", not(feature = "post-quantum"))),
+            feature = "high-availability"
+        ))]
         assert_eq!(
             protocol_hash_algorithm(),
             "sha256+fair-block-ordering+high-availability"
         );
-        #[cfg(feature = "insecure-fast-hash")]
+        #[cfg(all(feature = "insecure-fast-hash", not(feature = "post-quantum")))]
         #[cfg(not(feature = "high-availability"))]
         assert_eq!(protocol_hash_algorithm(), "xxh3-128x2+fair-block-ordering");
 
-        #[cfg(not(feature = "insecure-fast-hash"))]
+        #[cfg(not(all(feature = "insecure-fast-hash", not(feature = "post-quantum"))))]
         #[cfg(not(feature = "high-availability"))]
         assert_eq!(protocol_hash_algorithm(), "sha256+fair-block-ordering");
 

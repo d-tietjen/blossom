@@ -300,13 +300,19 @@ fn proposal_signature_binds_embedded_proof_fields() {
         consensus: true,
         approved_hash: Some(approved_blocks.hash()),
         approved_blocks: Some(approved_blocks.clone()),
-        verif: Some(vec![(keypair.public, Signature([7; 64]))]),
+        verif: Some(vec![(
+            keypair.public,
+            Signature::from_bytes([7; crate::crypto::SIGNATURE_LENGTH]),
+        )]),
         signature_tree: Some(approved_blocks.clone()),
         signature_tree_hash: Some(approved_blocks.hash()),
     };
     let header = signed_header_for_body(&keypair, MSGKey::Proposal, &body);
     let mut tampered = body.clone();
-    tampered.verif = Some(vec![(keypair.public, Signature([8; 64]))]);
+    tampered.verif = Some(vec![(
+        keypair.public,
+        Signature::from_bytes([8; crate::crypto::SIGNATURE_LENGTH]),
+    )]);
 
     assert!(body.validate().is_ok());
     assert!(header.verify_signature(MSGKey::Proposal, &body).is_ok());
