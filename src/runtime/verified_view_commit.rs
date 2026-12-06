@@ -46,7 +46,7 @@ impl ValidatedViewCandidate {
     }
 }
 
-/// A verified commit quorum and its candidate already retained in the view log.
+/// A verified commit quorum and its candidate retained by the signing state.
 pub(super) struct DurableViewDecision {
     proof: ViewQuorum,
     candidate: ValidatedViewCandidate,
@@ -191,6 +191,7 @@ impl NodeRuntime {
         decision: &DurableViewDecision,
     ) -> Result<Commit> {
         let target = &decision.candidate.target;
+        self.ensure_epoch_signing_permitted(target)?;
         let state = self.inner.state.read().expect("state lock poisoned");
         let parent = self.verified_view_parent(&state, Some(target))?;
         decision

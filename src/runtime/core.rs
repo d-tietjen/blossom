@@ -1,6 +1,203 @@
 //! Runtime construction, shared accessors, status, and telemetry plumbing.
 
+use std::io::{ErrorKind, Read};
+
 use super::*;
+
+struct ConfirmedOnlyActivation {
+    path: PathBuf,
+    marker: Vec<u8>,
+    initialize: bool,
+    exclusive: File,
+}
+
+impl ConfirmedOnlyActivation {
+    fn open(
+        path: &Path,
+        epoch_directory: &Path,
+        group: ConsensusGroupId,
+        genesis: HashType,
+        voter: PubKey,
+        allow_initialize: bool,
+    ) -> Result<Self> {
+        let path = std::path::absolute(path).map_err(activation_error)?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| activation_error("missing parent directory"))?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| activation_error("missing marker name"))?;
+        fs::create_dir_all(parent).map_err(activation_error)?;
+        let mut lock_name = std::ffi::OsString::from(".");
+        lock_name.push(name);
+        lock_name.push(".lock");
+        let exclusive = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(parent.join(lock_name))
+            .map_err(activation_error)?;
+        exclusive.try_lock().map_err(activation_error)?;
+
+        let marker = borsh::to_vec(&(1u16, group, genesis, voter)).map_err(activation_error)?;
+        let initialize = match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() => {
+                let mut stored = Vec::new();
+                File::open(&path)
+                    .map_err(activation_error)?
+                    .take(marker.len() as u64 + 1)
+                    .read_to_end(&mut stored)
+                    .map_err(activation_error)?;
+                if stored != marker {
+                    return Err(activation_error(
+                        "marker does not match chain, genesis, and signer",
+                    ));
+                }
+                false
+            }
+            Ok(_) => return Err(activation_error("marker is not a regular file")),
+            Err(error) if error.kind() == ErrorKind::NotFound && allow_initialize => true,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Err(activation_error(
+                    "first use requires explicit initialization",
+                ));
+            }
+            Err(error) => return Err(activation_error(error)),
+        };
+        let mut has_epoch = false;
+        match fs::read_dir(epoch_directory) {
+            Ok(files) => {
+                for file in files {
+                    if file
+                        .map_err(activation_error)?
+                        .path()
+                        .extension()
+                        .is_some_and(|ext| ext == "epoch")
+                    {
+                        has_epoch = true;
+                        break;
+                    }
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(activation_error(error)),
+        }
+        if initialize && has_epoch {
+            return Err(activation_error(
+                "initialization requires a fresh certified epoch directory",
+            ));
+        }
+        if !initialize && !has_epoch {
+            return Err(activation_error(
+                "activated signer is missing its certified epoch history",
+            ));
+        }
+        Ok(Self {
+            path,
+            marker,
+            initialize,
+            exclusive,
+        })
+    }
+
+    fn finish(self, committed_nonce: Nonce) -> Result<ConfirmedOnlySigner> {
+        let blocked_through = if self.initialize {
+            if committed_nonce != Nonce::new(0) {
+                return Err(activation_error("initialization requires the genesis head"));
+            }
+            snapshot::write_runtime_file_atomic(&self.path, |writer| {
+                writer.write_all(&self.marker).map_err(activation_error)
+            })?;
+            // The marker and any newly created ancestor must survive before
+            // this initial process can release its first signature.
+            for directory in self.path.ancestors().skip(2) {
+                File::open(directory)
+                    .and_then(|file| file.sync_all())
+                    .map_err(activation_error)?;
+            }
+            None
+        } else {
+            Some(committed_nonce.new_next())
+        };
+        Ok(ConfirmedOnlySigner {
+            blocked_through,
+            _exclusive: self.exclusive,
+        })
+    }
+}
+
+fn activation_error(error: impl std::fmt::Display) -> BlossomError {
+    BlossomError::InvalidConfiguration(format!("confirmed-only signer activation: {error}"))
+}
+
+#[cfg(test)]
+#[test]
+fn confirmed_only_restart_resumes_after_a_durable_certificate() {
+    let directory = tempfile::tempdir().unwrap();
+    let identity = NodeIdentity::generate("tcp", "127.0.0.1", 8080);
+    let marker = directory.path().join("signer");
+    let epochs = directory.path().join("epochs");
+    let configure = |initialize| {
+        RuntimeConfig::new(identity.clone())
+            .with_verified_epoch_log_path(&epochs)
+            .with_confirmed_only_signing(&marker, std::time::Duration::from_secs(60), initialize)
+    };
+
+    assert!(NodeRuntime::try_new(configure(false)).is_err());
+    let runtime = NodeRuntime::try_new(configure(true)).unwrap();
+    let target = runtime.next_epoch_target().unwrap();
+    assert!(runtime.can_sign_epoch_target(&target).unwrap());
+    assert!(NodeRuntime::try_new(configure(true)).is_err());
+    drop(runtime);
+
+    let runtime = NodeRuntime::try_new(configure(true)).unwrap();
+    assert!(!runtime.can_sign_epoch_target(&target).unwrap());
+    assert!(
+        runtime
+            .submit_local_block(Block::empty_with_nonce(target.nonce))
+            .is_err()
+    );
+    assert!(runtime.try_produce_dispatch(0).unwrap().is_none());
+    assert!(runtime.dispatch_local_block(0).is_err());
+    assert!(runtime.tick_verified_views().unwrap().is_empty());
+
+    let parent = runtime.epochchain().epochchain.pop().unwrap();
+    let mut confirmed = crate::state::build_verified_epoch(
+        &parent,
+        BTreeMap::new(),
+        ConsensusNodeRemovalPolicy::disabled(),
+    );
+    confirmed.set_hash();
+    let rank = parent
+        .body
+        .verifiers
+        .get_index_from_key(&identity.public_key())
+        .unwrap();
+    confirmed.signatures.insert(
+        rank,
+        identity.signer().unwrap().sign(confirmed.hash.as_ref()),
+    );
+    assert!(
+        runtime
+            .catch_up_certified_suffix(CertifiedEpochSuffix {
+                version: crate::state::CERTIFIED_EPOCH_SUFFIX_VERSION,
+                group_id: target.group_id,
+                anchor_hash: target.last_epoch,
+                anchor_nonce: parent.body.nonce,
+                epochs: vec![confirmed],
+            })
+            .unwrap()
+    );
+    let next = runtime.next_epoch_target().unwrap();
+    assert!(runtime.can_sign_epoch_target(&next).unwrap());
+    assert!(!runtime.can_sign_epoch_target(&target).unwrap());
+    drop(runtime);
+
+    fs::rename(&epochs, directory.path().join("retained-epochs")).unwrap();
+    assert!(NodeRuntime::try_new(configure(true)).is_err());
+    assert!(!epochs.exists());
+}
 
 impl NodeRuntime {
     /// Creates a runtime and panics when the configuration is invalid.
@@ -67,6 +264,36 @@ impl NodeRuntime {
             });
         }
         let group_id = genesis.body.group_id;
+        let activation = if let Some((path, _, allow_initialize)) = &config.confirmed_only_signing {
+            if config.trust_mode != TrustMode::Verified
+                || config.mode != RuntimeMode::Consensus
+                || config.verified_vote_log_path.is_some()
+                || config.verified_view_log.is_some()
+                || config.trusted_epoch_log_path.is_some()
+                || config.block_store_path.is_some()
+                || config.snapshot_path.is_some()
+                || config.epochchain.is_some()
+            {
+                return Err(BlossomError::InvalidConfiguration(
+                    "confirmed-only signing requires verified consensus and no other journals or snapshots".into(),
+                ));
+            }
+            let epoch_path = config.verified_epoch_log_path.as_deref().ok_or_else(|| {
+                BlossomError::InvalidConfiguration(
+                    "confirmed-only signing requires the verified epoch log".into(),
+                )
+            })?;
+            Some(ConfirmedOnlyActivation::open(
+                path,
+                epoch_path,
+                group_id,
+                genesis.hash,
+                config.self_node.public_key(),
+                *allow_initialize,
+            )?)
+        } else {
+            None
+        };
         let verified_epoch_log = if let Some(path) = config.verified_epoch_log_path.take() {
             if config.trust_mode != TrustMode::Verified || config.mode != RuntimeMode::Consensus {
                 return Err(BlossomError::InvalidConfiguration(
@@ -183,7 +410,7 @@ impl NodeRuntime {
             }
             None => None,
         };
-        let verified_vote_log = config
+        let mut verified_vote_log = config
             .verified_vote_log_path
             .map(|path| {
                 if config.trust_mode != TrustMode::Verified || config.mode != RuntimeMode::Consensus
@@ -224,19 +451,29 @@ impl NodeRuntime {
             .epochchain
             .last()
             .ok_or(BlossomError::EmptyEpochChain)?;
-        let verified_views = if let Some((path, timeout)) = config.verified_view_log.take() {
+        let view_configuration = config
+            .verified_view_log
+            .take()
+            .map(|(path, timeout)| (Some(path), timeout))
+            .or_else(|| {
+                config
+                    .confirmed_only_signing
+                    .take()
+                    .map(|(_, timeout, _)| (None, timeout))
+            });
+        let verified_views = if let Some((path, timeout)) = view_configuration {
             let committee: BTreeSet<_> = committed_epoch.body.verifiers.keys().copied().collect();
             if config.trust_mode != TrustMode::Verified
                 || config.mode != RuntimeMode::Consensus
                 || verified_epoch_log.is_none()
-                || verified_vote_log.is_none()
+                || (activation.is_none() && verified_vote_log.is_none())
                 || committee.len() > committed_parameters.quorum_size.get()
                 || !committee.contains(&state.self_node.public_key())
                 || timeout.is_zero()
                 || timeout > std::time::Duration::from_secs(60)
             {
                 return Err(BlossomError::InvalidConfiguration(
-                    "verified views require a single-round validator, durable votes and epochs, and a timeout up to 60 seconds".into(),
+                    "verified views require a single-round validator, a signing policy, durable epochs, and a timeout up to 60 seconds".into(),
                 ));
             }
             if signer.is_none() {
@@ -248,6 +485,16 @@ impl NodeRuntime {
         } else {
             None
         };
+        let confirmed_only_signer = activation
+            .map(|activation| {
+                let signer = activation.finish(committed_nonce)?;
+                verified_vote_log = Some(Mutex::new(verified_vote::VerifiedVoteLog::in_memory(
+                    group_id,
+                    state.self_node.public_key(),
+                )));
+                Ok::<_, BlossomError>(signer)
+            })
+            .transpose()?;
         let initial_membership = Arc::new(VerifiedMembershipView {
             group_id,
             epoch_hash: committed_epoch.hash,
@@ -285,6 +532,7 @@ impl NodeRuntime {
                 verified_vote_log,
                 verified_epoch_log,
                 verified_views,
+                confirmed_only_signer,
                 verified_view_writer_payload_limit: config.verified_view_writer_payload_limit,
                 verified_view_writer_block_byte_limit: config.verified_view_writer_block_byte_limit,
                 durable_block_store,
@@ -298,6 +546,30 @@ impl NodeRuntime {
                 membership_lease_watermarks: Mutex::new(config.membership_lease_watermarks),
             }),
         })
+    }
+
+    /// Reports whether this node can sign for the current certified target.
+    /// A reopened confirmed-only signer waits for authenticated catch-up to
+    /// durably advance its epoch before resuming participation.
+    pub fn can_sign_epoch_target(&self, target: &EpochTarget) -> Result<bool> {
+        Ok(self.epoch_signing_permitted(target) && self.next_epoch_target()? == *target)
+    }
+
+    pub(super) fn epoch_signing_permitted(&self, target: &EpochTarget) -> bool {
+        self.inner
+            .confirmed_only_signer
+            .as_ref()
+            .and_then(|signer| signer.blocked_through)
+            .is_none_or(|blocked| target.nonce > blocked)
+    }
+
+    pub(super) fn ensure_epoch_signing_permitted(&self, target: &EpochTarget) -> Result<()> {
+        if self.epoch_signing_permitted(target) {
+            return Ok(());
+        }
+        Err(BlossomError::InvalidConfiguration(
+            "confirmed-only signer is waiting for a newer durable certificate".into(),
+        ))
     }
 
     /// Returns the local node's public identity.

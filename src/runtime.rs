@@ -157,6 +157,7 @@ pub struct RuntimeConfig {
     verified_vote_log_path: Option<PathBuf>,
     verified_epoch_log_path: Option<PathBuf>,
     verified_view_log: Option<(PathBuf, std::time::Duration)>,
+    confirmed_only_signing: Option<(PathBuf, std::time::Duration, bool)>,
     verified_view_writer_payload_limit: Option<usize>,
     verified_view_writer_block_byte_limit: Option<usize>,
     membership_lease_watermarks: BTreeMap<MembershipLeaseChallenge, MembershipLeaseWatermark>,
@@ -183,6 +184,7 @@ impl RuntimeConfig {
             verified_vote_log_path: None,
             verified_epoch_log_path: None,
             verified_view_log: None,
+            confirmed_only_signing: None,
             verified_view_writer_payload_limit: None,
             verified_view_writer_block_byte_limit: None,
             membership_lease_watermarks: BTreeMap::new(),
@@ -291,6 +293,7 @@ impl RuntimeConfig {
             verified_vote_log_path: None,
             verified_epoch_log_path: None,
             verified_view_log: None,
+            confirmed_only_signing: None,
             verified_view_writer_payload_limit: None,
             verified_view_writer_block_byte_limit: None,
             membership_lease_watermarks,
@@ -342,6 +345,22 @@ impl RuntimeConfig {
         base_timeout: std::time::Duration,
     ) -> Self {
         self.verified_view_log = Some((path.into(), base_timeout));
+        self
+    }
+
+    /// Enables verified single-round signing with only certified epochs stored.
+    /// `path` is the exclusive signer activation marker. Set `allow_initialize`
+    /// only when provisioning a new signer against a fresh genesis. Reopening
+    /// an activated signer requires a newer durable certificate before it can
+    /// vote again, even when `allow_initialize` is set. Keep the marker and
+    /// certified epoch log together and never roll back either.
+    pub fn with_confirmed_only_signing(
+        mut self,
+        path: impl Into<PathBuf>,
+        timeout: std::time::Duration,
+        allow_initialize: bool,
+    ) -> Self {
+        self.confirmed_only_signing = Some((path.into(), timeout, allow_initialize));
         self
     }
 
@@ -436,6 +455,7 @@ struct RuntimeInner {
     verified_vote_log: Option<Mutex<verified_vote::VerifiedVoteLog>>,
     verified_epoch_log: Option<Mutex<verified_epochs::VerifiedEpochLog>>,
     verified_views: Option<Mutex<verified_view_consensus::VerifiedViewService>>,
+    confirmed_only_signer: Option<ConfirmedOnlySigner>,
     verified_view_writer_payload_limit: Option<usize>,
     verified_view_writer_block_byte_limit: Option<usize>,
     durable_block_store: Option<DurableBlockStore>,
@@ -448,6 +468,11 @@ struct RuntimeInner {
     verified_membership_tx: watch::Sender<Arc<VerifiedMembershipView>>,
     membership_lease_watermarks:
         Mutex<BTreeMap<MembershipLeaseChallenge, MembershipLeaseWatermark>>,
+}
+
+struct ConfirmedOnlySigner {
+    blocked_through: Option<Nonce>,
+    _exclusive: File,
 }
 
 #[derive(Debug, Clone, Copy)]

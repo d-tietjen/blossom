@@ -53,13 +53,13 @@ impl NodeRuntime {
 }
 
 pub(super) struct VerifiedViewService {
-    path: PathBuf,
+    path: Option<PathBuf>,
     timeout: Duration,
     consensus: Option<VerifiedViewConsensus>,
 }
 
 impl VerifiedViewService {
-    pub(super) fn new(path: PathBuf, timeout: Duration) -> Self {
+    pub(super) fn new(path: Option<PathBuf>, timeout: Duration) -> Self {
         Self {
             path,
             timeout,
@@ -77,7 +77,10 @@ impl VerifiedViewService {
                 .signer
                 .as_ref()
                 .ok_or(BlossomError::MissingSecretKey)?;
-            let log = VerifiedViewLog::open(self.path.clone(), &target, &committee, signer)?;
+            let log = match &self.path {
+                Some(path) => VerifiedViewLog::open(path.clone(), &target, &committee, signer)?,
+                None => VerifiedViewLog::in_memory(&target, &committee, signer)?,
+            };
             self.consensus = Some(VerifiedViewConsensus::new(
                 target,
                 committee,
@@ -152,6 +155,7 @@ impl VerifiedViewConsensus {
 
     pub(super) fn receive(&mut self, runtime: &NodeRuntime, envelope: ViewEnvelope) -> Result<()> {
         self.sync(runtime)?;
+        runtime.ensure_epoch_signing_permitted(&self.target)?;
         let current = self.log.current_view()?;
         if envelope.epoch() != &self.target {
             return Err(BlossomError::InvalidEpochNonce);
@@ -231,6 +235,9 @@ impl VerifiedViewConsensus {
     pub(super) fn tick(&mut self, runtime: &NodeRuntime) -> Result<Vec<ViewEnvelope>> {
         self.sync(runtime)?;
         let mut outgoing = Vec::new();
+        if !runtime.epoch_signing_permitted(&self.target) {
+            return Ok(outgoing);
+        }
         if self.decided.is_some() {
             self.drive_portable(runtime, &mut outgoing)?;
             return Ok(outgoing);

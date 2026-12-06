@@ -446,7 +446,9 @@ impl NodeRuntime {
             .lock()
             .expect("dispatch production lock poisoned");
         let target = self.next_epoch_target()?;
-        if required_target.is_some_and(|required| required != &target) {
+        if required_target.is_some_and(|required| required != &target)
+            || !self.epoch_signing_permitted(&target)
+        {
             return Ok(None);
         }
         {
@@ -1385,6 +1387,13 @@ impl NodeRuntime {
 
     /// Signs an application block with this node's in-memory key and queues it.
     pub fn submit_local_block(&self, mut block: Block) -> Result<AcceptedBlock> {
+        if self.inner.confirmed_only_signer.is_some() {
+            let target = self.next_epoch_target()?;
+            self.ensure_epoch_signing_permitted(&target)?;
+            if block.body.nonce != target.nonce || block.body.last_epoch != target.last_epoch {
+                return Err(BlossomError::InvalidEpochNonce);
+            }
+        }
         let signer = self
             .inner
             .signer
@@ -1411,6 +1420,7 @@ impl NodeRuntime {
             .lock()
             .expect("dispatch production lock poisoned");
         let target = self.next_epoch_target()?;
+        self.ensure_epoch_signing_permitted(&target)?;
         let span = self.start_telemetry_span(self.target_telemetry_meta(
             "block_formation",
             "block_submitted",
@@ -1510,6 +1520,7 @@ impl NodeRuntime {
     }
 
     fn dispatch_local_block_locked(&self, round: u8, target: EpochTarget) -> Result<Dispatch> {
+        self.ensure_epoch_signing_permitted(&target)?;
         if let Some(dispatch) = self
             .inner
             .state
