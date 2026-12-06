@@ -45,11 +45,22 @@ fn subset_gossip_converges_metadata_and_repairs_payloads() {
     let report = run_subset_gossip(config).unwrap();
 
     assert_eq!(report.rows.len(), 2);
+    assert!(report.rows.iter().any(|row| row.subset_repair_batches > 0));
     for row in report.rows {
         assert!(row.metadata_converged);
         assert!(row.subset_payloads_complete_after_repair);
         assert_eq!(row.subset_missing_payloads_after_repair, 0);
-        assert!(row.subset_wire_bytes <= row.full_wire_bytes);
+        assert!(row.subset_dispatch_bytes <= row.full_dispatch_bytes);
+
+        // Each repair batch sends a signed fetch and a signed delivery.
+        let signed_frame_bytes = FRAME_PREFIX_BYTES + crate::crypto::SIGNATURE_LENGTH;
+        let minimum_repair_bytes = 2 * signed_frame_bytes * row.subset_repair_batches
+            + row.subset_missing_payloads_before_repair * row.command_bytes;
+        assert!(row.subset_repair_bytes >= minimum_repair_bytes);
+        assert_eq!(
+            row.subset_wire_bytes,
+            row.subset_dispatch_bytes + row.control_bytes + row.subset_repair_bytes,
+        );
     }
 }
 
