@@ -1813,26 +1813,33 @@ pub(crate) fn block_merkle_root(blocks: &BTreeMap<HashType, Block>) -> HashType 
     }
 }
 
+fn verified_epoch_membership(
+    previous: &Epoch,
+    blocks: &BTreeMap<HashType, Block>,
+    removal_policy: ConsensusNodeRemovalPolicy,
+) -> (MemberSet, IndexTreeMap<PubKey, NodeIdentity>) {
+    let (legacy_verifiers, _) = apply_epoch_membership_transition(
+        &previous.body.verifiers,
+        blocks,
+        previous.hash,
+        previous.body.nonce.new_next(),
+        removal_policy,
+    );
+    apply_epoch_member_registry_transition(
+        &previous.body.members,
+        &legacy_verifiers,
+        blocks,
+        previous.body.group_id,
+        previous.hash,
+    )
+}
+
 pub(crate) fn build_verified_epoch(
     previous: &Epoch,
     blocks: BTreeMap<HashType, Block>,
     removal_policy: ConsensusNodeRemovalPolicy,
 ) -> Epoch {
-    let nonce = previous.body.nonce.new_next();
-    let (legacy_verifiers, _) = apply_epoch_membership_transition(
-        &previous.body.verifiers,
-        &blocks,
-        previous.hash,
-        nonce,
-        removal_policy,
-    );
-    let (members, verifiers) = apply_epoch_member_registry_transition(
-        &previous.body.members,
-        &legacy_verifiers,
-        &blocks,
-        previous.body.group_id,
-        previous.hash,
-    );
+    let (members, verifiers) = verified_epoch_membership(previous, &blocks, removal_policy);
     Epoch {
         hash: HashType::default(),
         signatures: BTreeMap::new(),
@@ -1842,7 +1849,7 @@ pub(crate) fn build_verified_epoch(
             verifiers,
             last_epoch: previous.hash,
             previous_nonce: Some(previous.body.nonce),
-            nonce,
+            nonce: previous.body.nonce.new_next(),
             merkle_root: block_merkle_root(&blocks),
             blocks,
             consensus_parameters: Some(previous.body.effective_consensus_parameters()),
@@ -1901,10 +1908,9 @@ pub(crate) fn validate_certified_extension(
     if epoch.body.merkle_root != block_merkle_root(&epoch.body.blocks) {
         return Err(BlossomError::InvalidBlockHash);
     }
-    let expected = build_verified_epoch(previous, epoch.body.blocks.clone(), removal_policy);
-    if epoch.body.members != expected.body.members
-        || !verifier_sets_equal(&epoch.body.verifiers, &expected.body.verifiers)
-    {
+    let (members, verifiers) =
+        verified_epoch_membership(previous, &epoch.body.blocks, removal_policy);
+    if epoch.body.members != members || !verifier_sets_equal(&epoch.body.verifiers, &verifiers) {
         return Err(BlossomError::WireProtocol(
             "certified epoch membership transition mismatch".to_string(),
         ));
