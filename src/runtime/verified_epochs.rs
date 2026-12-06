@@ -154,6 +154,45 @@ impl VerifiedEpochLog {
         )
     }
 
+    /// Archives one epoch already authenticated and installed by verified views
+    /// or certified catch-up. The runtime state is append-only in this mode.
+    pub(super) fn append_next_installed_epoch(
+        &mut self,
+        state: &RwLock<LocalState>,
+    ) -> Result<Option<Nonce>> {
+        let epoch = {
+            let state = state.read().expect("state lock poisoned");
+            let installed = &state.epochchain.epochchain;
+            let parent_index = self
+                .count
+                .checked_sub(1)
+                .ok_or_else(|| storage_error("epoch archive is missing genesis"))?;
+            let parent = installed
+                .get(parent_index)
+                .ok_or_else(|| storage_error("installed history ends before the durable epoch"))?;
+            if Some(parent.hash) != self.tip || parent.body.nonce.value() != parent_index as u64 {
+                return Err(storage_error(
+                    "installed history conflicts with the durable epoch",
+                ));
+            }
+            let Some(next) = installed.get(self.count) else {
+                return Ok(None);
+            };
+            if next.body.group_id != parent.body.group_id
+                || next.body.last_epoch != parent.hash
+                || next.body.previous_nonce != Some(parent.body.nonce)
+                || next.body.nonce.value() != self.count as u64
+            {
+                return Err(storage_error(
+                    "installed epoch does not extend the durable epoch",
+                ));
+            }
+            next.clone()
+        };
+        self.append_record(&epoch)?;
+        Ok(Some(epoch.body.nonce))
+    }
+
     fn append_entries<'a>(
         &mut self,
         mut epochs: impl Iterator<Item = EpochToAppend<'a>>,
@@ -189,11 +228,16 @@ impl VerifiedEpochLog {
                     certified.check_parent(parent, removal_policy)?;
                 }
             }
-            self.write_epoch(epoch)?;
-            self.tip = Some(epoch.hash);
-            self.count += 1;
+            self.append_record(epoch)?;
             previous = Some(epoch);
         }
+        Ok(())
+    }
+
+    fn append_record(&mut self, epoch: &Epoch) -> Result<()> {
+        self.write_epoch(epoch)?;
+        self.tip = Some(epoch.hash);
+        self.count += 1;
         Ok(())
     }
 

@@ -236,6 +236,16 @@ impl NodeRuntime {
                 "high-availability mode uses HighAvailabilityRuntime, not NodeRuntime".to_string(),
             ));
         }
+        if config.background_verified_storage.is_some()
+            && (config.confirmed_only_signing.is_none()
+                || config.trust_mode != TrustMode::Verified
+                || config.mode != RuntimeMode::Consensus
+                || config.verified_epoch_log_path.is_none())
+        {
+            return Err(BlossomError::InvalidConfiguration(
+                "background verified storage requires confirmed-only verified consensus and an epoch archive".into(),
+            ));
+        }
         let signer = config.self_node.signer().ok();
         config.self_node = config.self_node.public_only();
         let requested_group_id = config.group_id;
@@ -446,6 +456,9 @@ impl NodeRuntime {
             .map(|epoch| epoch.body.nonce)
             .unwrap_or_default();
         let (epoch_commit_tx, _) = watch::channel(committed_nonce);
+        let verified_epoch_archive_tx = config
+            .background_verified_storage
+            .map(|_| watch::channel(committed_nonce).0);
         let committed_epoch = state
             .epochchain
             .epochchain
@@ -540,6 +553,8 @@ impl NodeRuntime {
                 snapshot_write_lock: Mutex::new(()),
                 verified_vote_log,
                 verified_epoch_log,
+                background_verified_storage: config.background_verified_storage,
+                verified_epoch_archive_tx,
                 verified_views,
                 confirmed_only_signer,
                 verified_view_writer_payload_limit: config.verified_view_writer_payload_limit,
@@ -606,9 +621,28 @@ impl NodeRuntime {
         self.inner.consensus_parameters
     }
 
-    /// Subscribes to durable local epoch-chain advancement.
+    /// Subscribes to local certified epoch-chain advancement.
+    ///
+    /// With background verified storage, this reports installed epochs before
+    /// they are archived. Use the separate archive watch for durable progress.
     pub fn subscribe_epoch_commits(&self) -> watch::Receiver<Nonce> {
         self.inner.epoch_commit_tx.subscribe()
+    }
+
+    /// Returns the last epoch persisted by the background verified archive.
+    pub fn verified_epoch_archive_nonce(&self) -> Option<Nonce> {
+        self.inner
+            .verified_epoch_archive_tx
+            .as_ref()
+            .map(|archive| *archive.borrow())
+    }
+
+    /// Watches durable epoch advancement when background verified storage is enabled.
+    pub fn subscribe_verified_epoch_archive(&self) -> Option<watch::Receiver<Nonce>> {
+        self.inner
+            .verified_epoch_archive_tx
+            .as_ref()
+            .map(watch::Sender::subscribe)
     }
 
     /// Watches the current certified member/relay view.
@@ -803,7 +837,8 @@ impl NodeRuntime {
     }
 
     /// Retries publication of an installed verified epoch.
-    /// This finishes durable epoch storage and updates the local commit and membership watches.
+    /// Updates the local commit and membership watches and finishes epoch storage
+    /// when synchronous storage is configured.
     pub fn retry_verified_epoch_publication(&self) -> Result<()> {
         if self.inner.verified_epoch_log.is_none() {
             return Ok(());
@@ -846,8 +881,7 @@ impl NodeRuntime {
         });
         if self.inner.verified_epoch_log.is_some() {
             // Concurrent publishers can release the state lock in a different
-            // order from their notifications. Publish only durable heads and
-            // keep both watch streams monotonic.
+            // order from their notifications. Keep both watch streams monotonic.
             self.inner.epoch_commit_tx.send_if_modified(|current| {
                 if *current > nonce {
                     return false;

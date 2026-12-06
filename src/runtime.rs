@@ -26,7 +26,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -156,6 +156,7 @@ pub struct RuntimeConfig {
     pub trusted_epoch_log_path: Option<PathBuf>,
     verified_vote_log_path: Option<PathBuf>,
     verified_epoch_log_path: Option<PathBuf>,
+    background_verified_storage: Option<NonZeroU64>,
     verified_view_log: Option<(PathBuf, std::time::Duration)>,
     confirmed_only_signing: Option<(PathBuf, std::time::Duration, bool)>,
     verified_view_proposal_grace: std::time::Duration,
@@ -184,6 +185,7 @@ impl RuntimeConfig {
             trusted_epoch_log_path: None,
             verified_vote_log_path: None,
             verified_epoch_log_path: None,
+            background_verified_storage: None,
             verified_view_log: None,
             confirmed_only_signing: None,
             verified_view_proposal_grace: std::time::Duration::ZERO,
@@ -294,6 +296,7 @@ impl RuntimeConfig {
             trusted_epoch_log_path: None,
             verified_vote_log_path: None,
             verified_epoch_log_path: None,
+            background_verified_storage: None,
             verified_view_log: None,
             confirmed_only_signing: None,
             verified_view_proposal_grace: std::time::Duration::ZERO,
@@ -335,6 +338,15 @@ impl RuntimeConfig {
     /// on each commit. Explicit JSON exports remain available.
     pub fn with_verified_epoch_log_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.verified_epoch_log_path = Some(path.into());
+        self
+    }
+
+    /// Defers certified epoch archive writes in confirmed-only verified consensus.
+    ///
+    /// The application must drive the archive flush separately from consensus.
+    /// The signing window limits how far the signer can advance a reservation.
+    pub fn with_background_verified_storage(mut self, window: NonZeroU64) -> Self {
+        self.background_verified_storage = Some(window);
         self
     }
 
@@ -465,6 +477,8 @@ struct RuntimeInner {
     snapshot_write_lock: Mutex<()>,
     verified_vote_log: Option<Mutex<verified_vote::VerifiedVoteLog>>,
     verified_epoch_log: Option<Mutex<verified_epochs::VerifiedEpochLog>>,
+    background_verified_storage: Option<NonZeroU64>,
+    verified_epoch_archive_tx: Option<watch::Sender<Nonce>>,
     verified_views: Option<Mutex<verified_view_consensus::VerifiedViewService>>,
     confirmed_only_signer: Option<ConfirmedOnlySigner>,
     verified_view_writer_payload_limit: Option<usize>,

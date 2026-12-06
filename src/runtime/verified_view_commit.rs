@@ -277,9 +277,11 @@ impl NodeRuntime {
             }
             return Err(error);
         }
-        log.lock()
-            .map_err(|_| BlossomError::Io("verified epoch log lock poisoned".into()))?
-            .append_certified_view(&state.epochchain.epochchain, &certified, policy)?;
+        if self.inner.background_verified_storage.is_none() {
+            log.lock()
+                .map_err(|_| BlossomError::Io("verified epoch log lock poisoned".into()))?
+                .append_certified_view(&state.epochchain.epochchain, &certified, policy)?;
+        }
         state.epochchain.epochchain.push(certified.epoch);
         drop(state);
         self.finish_certified_epoch_install()
@@ -463,6 +465,143 @@ mod tests {
             .with_verified_vote_log_path(directory.join("vote.borsh"))
             .with_verified_epoch_log_path(directory.join("epochs"))
             .with_verified_view_log(directory.join("view.borsh"), Duration::from_secs(60))
+    }
+
+    #[test]
+    fn background_archive_keeps_live_publication_independent_of_persistence() {
+        let directory = tempfile::tempdir().unwrap();
+        let epochs = directory.path().join("epochs");
+        let identity = NodeIdentity::generate("tcp", "127.0.0.1", 8080);
+        let window = NonZeroU64::new(4).unwrap();
+        assert!(matches!(
+            NodeRuntime::try_new(
+                RuntimeConfig::new(identity.clone())
+                    .with_verified_epoch_log_path(&epochs)
+                    .with_background_verified_storage(window)
+            ),
+            Err(BlossomError::InvalidConfiguration(_))
+        ));
+        assert!(!epochs.exists());
+        let runtime = NodeRuntime::try_new(
+            RuntimeConfig::new(identity)
+                .with_verified_epoch_log_path(&epochs)
+                .with_confirmed_only_signing(
+                    directory.path().join("activation"),
+                    Duration::from_secs(60),
+                    true,
+                )
+                .with_background_verified_storage(window),
+        )
+        .unwrap();
+        let signer = runtime.inner.signer.as_ref().unwrap();
+        let (target, committee) = runtime.verified_view_context().unwrap();
+        let blocks_for = |target: &EpochTarget| {
+            let mut block = Block::empty_with_nonce(target.nonce);
+            block.body.last_epoch = target.last_epoch;
+            block
+                .body
+                .txs
+                .push(crate::Transaction::new(b"archive payload"));
+            block.sign_with(signer);
+            BTreeMap::from([(block.hash, block)])
+        };
+        let candidate = runtime
+            .verified_view_candidate(&target, blocks_for(&target))
+            .unwrap();
+        let hash = candidate.hash();
+        let vote = ViewVote {
+            epoch: target.clone(),
+            view: 0,
+            candidate: hash,
+        };
+        let proof = ViewQuorum {
+            signatures: BTreeMap::from([(
+                signer.public_key(),
+                vote.sign(ViewVotePhase::Commit, signer),
+            )]),
+            vote,
+        };
+        let mut journal = VerifiedViewLog::in_memory(&target, &committee, signer).unwrap();
+        let decision = runtime
+            .seal_verified_view_decision(&mut journal, proof, candidate)
+            .unwrap();
+        let certified = runtime
+            .verified_view_certificate(
+                &decision,
+                &BTreeMap::from([(signer.public_key(), signer.sign(hash.as_ref()))]),
+            )
+            .unwrap();
+        let first = certified.epoch();
+        let second_target = view_target(first);
+        let mut second = build_verified_epoch(
+            first,
+            blocks_for(&second_target),
+            runtime.inner.consensus_node_removal_policy,
+        );
+        second.set_hash();
+        second
+            .signatures
+            .insert(0, signer.sign(second.hash.as_ref()));
+        let expected_first = borsh::to_vec(&(1u16, first)).unwrap();
+        let expected_second = borsh::to_vec(&(1u16, &second)).unwrap();
+        let suffix = CertifiedEpochSuffix {
+            version: CERTIFIED_EPOCH_SUFFIX_VERSION,
+            group_id: target.group_id,
+            anchor_hash: hash,
+            anchor_nonce: target.nonce,
+            epochs: vec![second],
+        };
+        let live = runtime.subscribe_epoch_commits();
+        let archived = runtime.subscribe_verified_epoch_archive().unwrap();
+        let archive_lock = runtime
+            .inner
+            .verified_epoch_log
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap();
+        let (installed, completed) = std::sync::mpsc::channel();
+        let worker_runtime = runtime.clone();
+        let installer = std::thread::spawn(move || {
+            let result = worker_runtime
+                .install_verified_view_epoch(certified)
+                .and_then(|first| {
+                    worker_runtime
+                        .catch_up_certified_suffix(suffix)
+                        .map(|second| (first, second))
+                });
+            installed.send(result).unwrap();
+        });
+        let installed_without_archive = completed.recv_timeout(Duration::from_secs(5));
+        drop(archive_lock);
+        installer.join().unwrap();
+        assert_eq!(installed_without_archive.unwrap().unwrap(), (true, true));
+        assert_eq!(*live.borrow(), second_target.nonce);
+        assert_eq!(*archived.borrow(), Nonce::default());
+        assert_eq!(
+            runtime.verified_epoch_archive_nonce(),
+            Some(Nonce::default())
+        );
+
+        let first_path = epochs.join(format!("{:020}.epoch", target.nonce.value()));
+        let second_path = epochs.join(format!("{:020}.epoch", second_target.nonce.value()));
+        assert!(!first_path.exists());
+        assert!(!second_path.exists());
+        fs::create_dir(&first_path).unwrap();
+        assert!(runtime.flush_verified_epoch_archive().is_err());
+        assert_eq!(*live.borrow(), second_target.nonce);
+        assert_eq!(*archived.borrow(), Nonce::default());
+        assert!(!second_path.exists());
+        fs::remove_dir(&first_path).unwrap();
+
+        assert!(runtime.flush_verified_epoch_archive().unwrap());
+        assert_eq!(*archived.borrow(), target.nonce);
+        assert_eq!(fs::read(first_path).unwrap(), expected_first);
+        assert!(!second_path.exists());
+        assert!(runtime.flush_verified_epoch_archive().unwrap());
+        assert_eq!(*archived.borrow(), second_target.nonce);
+        assert_eq!(fs::read(second_path).unwrap(), expected_second);
+        assert!(!runtime.flush_verified_epoch_archive().unwrap());
     }
 
     #[test]

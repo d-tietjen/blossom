@@ -126,7 +126,6 @@ impl NodeRuntime {
             .epochchain
             .epochchain
             .last()
-            .cloned()
             .ok_or(BlossomError::EmptyEpochChain)?;
         if suffix.anchor_hash != local_tip.hash || suffix.anchor_nonce != local_tip.body.nonce {
             if skip_expired_anchor && local_tip.body.nonce > suffix.anchor_nonce {
@@ -134,7 +133,7 @@ impl NodeRuntime {
             }
             return Err(BlossomError::InvalidEpochNonce);
         }
-        suffix.validate_from(&local_tip, self.inner.consensus_node_removal_policy)?;
+        suffix.validate_from(local_tip, self.inner.consensus_node_removal_policy)?;
         if suffix.epochs.is_empty() {
             return Ok(false);
         }
@@ -312,9 +311,12 @@ impl NodeRuntime {
         self.snapshot()?.write_validated_json_atomic(path.as_ref())
     }
 
-    /// Persists committed epochs and the runtime snapshot to configured storage.
+    /// Persists the configured snapshot and any synchronously stored epochs.
+    /// Applications using background verified storage drive its archive separately.
     pub fn persist_snapshot(&self) -> Result<()> {
-        if self.inner.verified_epoch_log.is_some() {
+        if self.inner.verified_epoch_log.is_some()
+            && self.inner.background_verified_storage.is_none()
+        {
             let state = self.inner.state.read().expect("state lock poisoned");
             self.append_verified_epochs(&state.epochchain, &[])?;
         }
@@ -324,11 +326,37 @@ impl NodeRuntime {
         Ok(())
     }
 
+    /// Writes the next installed epoch to the background verified archive.
+    ///
+    /// This blocking operation processes at most one epoch and returns whether
+    /// the durable prefix advanced. It releases the runtime state before I/O.
+    pub fn flush_verified_epoch_archive(&self) -> Result<bool> {
+        let Some(archive) = &self.inner.verified_epoch_archive_tx else {
+            return Ok(false);
+        };
+        let log = self.inner.verified_epoch_log.as_ref().ok_or_else(|| {
+            BlossomError::InvalidConfiguration(
+                "background verified storage requires an epoch archive".into(),
+            )
+        })?;
+        let mut log = log
+            .lock()
+            .map_err(|_| BlossomError::Io("verified epoch log lock poisoned".into()))?;
+        let Some(nonce) = log.append_next_installed_epoch(&self.inner.state)? else {
+            return Ok(false);
+        };
+        archive.send_replace(nonce);
+        Ok(true)
+    }
+
     pub(super) fn append_verified_epochs(
         &self,
         chain: &EpochChain,
         suffix: &[Epoch],
     ) -> Result<()> {
+        if self.inner.background_verified_storage.is_some() {
+            return Ok(());
+        }
         if let Some(log) = &self.inner.verified_epoch_log {
             log.lock()
                 .map_err(|_| BlossomError::Io("verified epoch log lock poisoned".into()))?
