@@ -1450,7 +1450,7 @@ fn block_body_wire_len(body: &BlockBody) -> Result<usize> {
 }
 
 fn transaction_wire_len(tx: &Transaction) -> Result<usize> {
-    let base = checked_sum([32, 4, tx.payload.bytes.len()])?;
+    let base = checked_sum([32, 4, tx.payload_len()])?;
 
     #[cfg(feature = "filtered-transactions")]
     {
@@ -1614,7 +1614,7 @@ fn append_block_body(bytes: &mut Vec<u8>, body: &BlockBody) {
     append_len(bytes, body.node_admissions.len());
     append_len(bytes, body.txs.len());
     for tx in &body.txs {
-        let payload = tx.payload.bytes.as_slice();
+        let payload = tx.payload();
         append_hash(bytes, tx.hash);
         append_len(bytes, payload.len());
         bytes.extend_from_slice(payload);

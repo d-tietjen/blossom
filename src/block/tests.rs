@@ -4,6 +4,46 @@ use super::*;
 use crate::crypto::Keypair;
 use crate::encounter::{EncounterOutcome, EncounterPhase, EncounterRecord, EncounterRecordBody};
 
+#[test]
+fn transaction_payload_clones_share_bytes_and_keep_the_legacy_encoding() {
+    #[derive(BorshSerialize, Serialize)]
+    struct LegacyTransaction {
+        hash: HashType,
+        payload: Vec<u8>,
+        #[cfg(feature = "filtered-transactions")]
+        filtered_slot: Option<FilteredTransactionSlot>,
+        #[cfg(feature = "filtered-transactions")]
+        filtered_view: FilteredPayloadView,
+    }
+
+    let bytes = vec![0, 1, 127, 255];
+    let transaction = Transaction::new(bytes.clone());
+    let legacy = LegacyTransaction {
+        hash: HashType::hash(&bytes),
+        payload: bytes.clone(),
+        #[cfg(feature = "filtered-transactions")]
+        filtered_slot: None,
+        #[cfg(feature = "filtered-transactions")]
+        filtered_view: FilteredPayloadView::Transparent,
+    };
+
+    let binary = borsh::to_vec(&legacy).unwrap();
+    assert_eq!(borsh::to_vec(&transaction).unwrap(), binary);
+    let decoded = borsh::from_slice::<Transaction>(&binary).unwrap();
+    assert_eq!(decoded.payload(), bytes);
+    let json = serde_json::to_string(&legacy).unwrap();
+    assert_eq!(serde_json::to_string(&transaction).unwrap(), json);
+    let decoded = serde_json::from_str::<Transaction>(&json).unwrap();
+    assert_eq!(decoded.payload(), bytes);
+
+    let mut clone = transaction.clone();
+    assert_eq!(transaction.payload().as_ptr(), clone.payload().as_ptr());
+    clone.payload_mut().as_mut_slice()[0] = 9;
+    assert_ne!(transaction.payload().as_ptr(), clone.payload().as_ptr());
+    assert_eq!(Vec::from(transaction.into_payload()), bytes);
+    assert_eq!(clone.into_payload().into_bytes(), [9, 1, 127, 255]);
+}
+
 #[cfg(feature = "fair-block-ordering")]
 fn sealed_test_block(label: &str, txs: &[&str]) -> Block {
     let mut block = Block::default();
@@ -448,7 +488,7 @@ fn filtered_transactions_share_canonical_hash_across_full_and_tombstone_views() 
     );
 
     let mut invalid_tombstone = tombstone_block;
-    invalid_tombstone.body.txs[0].payload_mut().bytes = b"not-a-tombstone".to_vec();
+    *invalid_tombstone.body.txs[0].payload_mut() = TransactionPayload::new(b"not-a-tombstone");
     assert_eq!(
         invalid_tombstone.verify_integrity(),
         Err(BlossomError::WireProtocol(

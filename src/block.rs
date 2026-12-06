@@ -4,6 +4,7 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "fair-block-ordering")]
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::admission::NodeAdmission;
@@ -25,19 +26,19 @@ const FAIR_BLOCK_ORDER_KEY_DOMAIN: &[u8] = b"blossom.fair-block-order.key.v1";
 /// Blossom does not parse this payload. Applications can store any stable
 /// encoding here, including versioned binary structs or key/value records.
 /// The bytes are committed into the block hash through their enclosing
-/// [`Transaction`].
+/// [`Transaction`]. Clones share the payload bytes until one is modified.
 #[derive(Serialize, Deserialize, BorshSerialize, BorshDeserialize, Debug, Clone, Default)]
 #[serde(transparent)]
 #[repr(transparent)]
 pub struct TransactionPayload {
-    pub(crate) bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
 }
 
 impl TransactionPayload {
     #[inline]
     pub fn new(bytes: impl Into<Vec<u8>>) -> Self {
         Self {
-            bytes: bytes.into(),
+            bytes: Arc::new(bytes.into()),
         }
     }
 
@@ -48,12 +49,12 @@ impl TransactionPayload {
 
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        &mut self.bytes
+        Arc::make_mut(&mut self.bytes).as_mut_slice()
     }
 
     #[inline]
     pub fn into_bytes(self) -> Vec<u8> {
-        self.bytes
+        Arc::unwrap_or_clone(self.bytes)
     }
 
     #[inline]
@@ -105,7 +106,7 @@ impl From<String> for TransactionPayload {
 impl From<TransactionPayload> for Vec<u8> {
     #[inline]
     fn from(value: TransactionPayload) -> Self {
-        value.bytes
+        value.into_bytes()
     }
 }
 
@@ -313,16 +314,7 @@ pub struct Transaction {
 impl Transaction {
     #[inline]
     pub fn new(bytes: impl Into<Vec<u8>>) -> Self {
-        let bytes = bytes.into();
-        let hash = HashType::hash(&bytes);
-        Self {
-            hash,
-            payload: TransactionPayload { bytes },
-            #[cfg(feature = "filtered-transactions")]
-            filtered_slot: None,
-            #[cfg(feature = "filtered-transactions")]
-            filtered_view: FilteredPayloadView::Transparent,
-        }
+        Self::from_payload(TransactionPayload::new(bytes))
     }
 
     #[inline]
