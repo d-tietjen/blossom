@@ -161,6 +161,32 @@ struct DurableViewFile {
     _exclusive: File,
 }
 
+impl DurableViewFile {
+    fn lock(path: PathBuf) -> Result<Self> {
+        let path = std::path::absolute(path).map_err(log_error)?;
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| log_error("path must end in a valid filename"))?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| log_error("missing parent directory"))?;
+        create_parents(parent)?;
+        let exclusive = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(parent.join(format!(".{name}.lock")))
+            .map_err(log_error)?;
+        exclusive.try_lock().map_err(log_error)?;
+        Ok(Self {
+            path,
+            _exclusive: exclusive,
+        })
+    }
+}
+
 impl VerifiedViewLog {
     pub(super) fn in_memory(
         epoch: &EpochTarget,
@@ -190,42 +216,56 @@ impl VerifiedViewLog {
         if !committee.contains(&voter) {
             return Err(BlossomError::UnknownSender);
         }
-        let path = std::path::absolute(path).map_err(log_error)?;
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| log_error("path must end in a valid filename"))?;
-        let parent = path
-            .parent()
-            .ok_or_else(|| log_error("missing parent directory"))?;
-        create_parents(parent)?;
-        let exclusive = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(parent.join(format!(".{name}.lock")))
-            .map_err(log_error)?;
-        exclusive.try_lock().map_err(log_error)?;
-        let state = if let Some(state) = read_state(&path, &voter)? {
+        let durable = DurableViewFile::lock(path)?;
+        let state = if let Some(state) = read_state(&durable.path, &voter)? {
             state.verify(&voter)?;
             state
         } else {
             let state = ViewFile::new(epoch, committee);
-            write_state(&path, &state, signer)?;
+            write_state(&durable.path, &state, signer)?;
             state
         };
         let mut log = Self {
-            durable: Some(DurableViewFile {
-                path,
-                _exclusive: exclusive,
-            }),
+            durable: Some(durable),
             voter,
             state,
             failed: false,
         };
         log.advance_epoch(epoch, committee, signer)?;
         Ok(log)
+    }
+
+    pub(super) fn restore_for_target(
+        path: PathBuf,
+        target: &EpochTarget,
+        committee: &BTreeSet<PubKey>,
+        voter: PubKey,
+    ) -> Result<Option<Self>> {
+        if !path.try_exists().map_err(log_error)? {
+            return Ok(None);
+        }
+        let durable = DurableViewFile::lock(path)?;
+        let Some(state) = read_state(&durable.path, &voter)? else {
+            return Ok(None);
+        };
+        if state.epoch != *target || state.committee != *committee {
+            return Ok(None);
+        }
+        state.verify(&voter)?;
+        Ok(Some(Self {
+            durable: Some(durable),
+            voter,
+            state,
+            failed: false,
+        }))
+    }
+
+    pub(super) fn has_candidate_for_target(&self, target: &EpochTarget) -> Result<bool> {
+        self.check_available()?;
+        Ok(self.state.epoch == *target
+            && (self.state.prepare_proposal.is_some()
+                || self.state.prepared_proposal.is_some()
+                || self.state.decision.is_some()))
     }
 
     /// Advance only to a target derived from a newer, already durable certified head.

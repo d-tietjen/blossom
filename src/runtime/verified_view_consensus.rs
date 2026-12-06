@@ -18,6 +18,19 @@ impl NodeRuntime {
         self.inner.verified_views.is_some()
     }
 
+    pub(crate) fn has_verified_view_work_for_target(&self, target: &EpochTarget) -> Result<bool> {
+        let Some(service) = &self.inner.verified_views else {
+            return Ok(false);
+        };
+        if !self.can_sign_epoch_target(target)? {
+            return Ok(false);
+        }
+        service
+            .lock()
+            .map_err(view_lock_error)?
+            .has_work_for_target(self, target)
+    }
+
     #[cfg(test)]
     pub(crate) fn tick_verified_views(&self) -> Result<Vec<WireRequest>> {
         self.tick_verified_views_for_target(&self.next_epoch_target()?)
@@ -65,6 +78,7 @@ pub(super) struct VerifiedViewService {
     timeout: Duration,
     proposal_grace: Duration,
     consensus: Option<VerifiedViewConsensus>,
+    scanned_target: Option<EpochTarget>,
 }
 
 impl VerifiedViewService {
@@ -74,7 +88,39 @@ impl VerifiedViewService {
             timeout,
             proposal_grace,
             consensus: None,
+            scanned_target: None,
         }
+    }
+
+    fn has_work_for_target(&mut self, runtime: &NodeRuntime, target: &EpochTarget) -> Result<bool> {
+        if let Some(consensus) = &self.consensus {
+            return consensus.log.has_candidate_for_target(target);
+        }
+        let Some(path) = &self.path else {
+            return Ok(false);
+        };
+        if self.scanned_target.as_ref() == Some(target) {
+            return Ok(false);
+        }
+        let (current, committee) = runtime.verified_view_context()?;
+        if &current != target {
+            return Ok(false);
+        }
+        let voter = runtime.self_node().public_key();
+        let log = VerifiedViewLog::restore_for_target(path.clone(), target, &committee, voter)?;
+        self.scanned_target = Some(current.clone());
+        let Some(log) = log else {
+            return Ok(false);
+        };
+        let has_work = log.has_candidate_for_target(target)?;
+        self.consensus = Some(VerifiedViewConsensus::new(
+            current,
+            committee,
+            log,
+            self.timeout,
+            self.proposal_grace,
+        ));
+        Ok(has_work)
     }
 
     fn consensus(&mut self, runtime: &NodeRuntime) -> Result<&mut VerifiedViewConsensus> {
@@ -796,8 +842,77 @@ fn quorum(vote: &ViewVote, votes: &Votes, needed: usize) -> Option<ViewQuorum> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tcp::{ConsensusDriverConfig, TcpNode};
     use crate::verified_view::ViewVotePhase;
     use crate::wire::EncodedFrame;
+
+    #[tokio::test]
+    async fn request_driven_restart_resumes_a_sealed_prepare() {
+        let directory = tempfile::tempdir().unwrap();
+        let view_path = directory.path().join("view.borsh");
+        let identity = NodeIdentity::generate("tcp", "127.0.0.1", 8080);
+        let signer = identity.signer().unwrap();
+        let config = || {
+            RuntimeConfig::new(identity.clone())
+                .with_verified_vote_log_path(directory.path().join("vote.borsh"))
+                .with_verified_epoch_log_path(directory.path().join("epochs"))
+                .with_verified_view_log(&view_path, Duration::from_secs(60))
+        };
+        let runtime = NodeRuntime::try_new(config()).unwrap();
+        let target = runtime.next_epoch_target().unwrap();
+        assert!(!runtime.has_verified_view_work_for_target(&target).unwrap());
+        assert!(!view_path.exists());
+        assert!(!directory.path().join(".view.borsh.lock").exists());
+
+        let mut block = Block::empty_with_nonce(target.nonce);
+        block.body.last_epoch = target.last_epoch;
+        block
+            .body
+            .txs
+            .push(crate::Transaction::new(b"retained work"));
+        block.sign_with(&signer);
+        let blocks = Blocks::from([(block.hash, block)]);
+        let candidate = runtime
+            .verified_view_candidate(&target, blocks.clone())
+            .unwrap();
+        let hash = candidate.hash();
+        let vote = ViewVote {
+            epoch: target.clone(),
+            view: 0,
+            candidate: hash,
+        };
+        let proposal = ViewProposal::sign(vote, blocks, None, &signer).unwrap();
+        runtime
+            .receive_verified_views(vec![ViewEnvelope::Proposal(proposal)])
+            .unwrap();
+        drop(runtime);
+
+        let runtime = NodeRuntime::try_new(config()).unwrap();
+        assert_eq!(runtime.status().unwrap().pending_blocks, 0);
+        assert!(!runtime.has_peer_consensus_work_for_target(&target).unwrap());
+        let next = EpochTarget {
+            nonce: target.nonce.new_next(),
+            ..target.clone()
+        };
+        assert!(!runtime.has_verified_view_work_for_target(&next).unwrap());
+        let mut committed = runtime.subscribe_epoch_commits();
+        let driver = TcpNode::new(runtime.clone()).run_consensus_driver(ConsensusDriverConfig {
+            require_local_pending_block: true,
+            drive_dispatch: false,
+            ..ConsensusDriverConfig::default()
+        });
+        tokio::select! {
+            result = tokio::time::timeout(
+                Duration::from_secs(5),
+                committed.wait_for(|nonce| *nonce == target.nonce),
+            ) => {
+                result.expect("the retained candidate should commit").unwrap();
+            }
+            result = driver => panic!("consensus driver exited: {result:?}"),
+        }
+        assert_eq!(runtime.status().unwrap().last_epoch, hash);
+        assert!(!runtime.has_verified_view_work_for_target(&target).unwrap());
+    }
 
     #[test]
     fn compact_verified_view_decision_requires_a_matching_validated_candidate() {

@@ -96,7 +96,8 @@ pub struct ConsensusDriverConfig {
     /// share. Trusted consensus may still opt out.
     pub drive_prefill: bool,
     pub drive_dispatch: bool,
-    /// Do not initiate an epoch without local work or peer protocol work for that target.
+    /// Do not initiate an epoch without local work, peer protocol work, or a
+    /// recoverable verified-view candidate for that target.
     ///
     /// This is useful for request-driven deployments and benchmarks that must
     /// not create empty epochs while idle. The compatibility default remains
@@ -310,23 +311,29 @@ impl TcpNode {
                 interval.tick().await;
             }
             let result = if config.require_local_pending_block {
-                let status = self.runtime.status()?;
-                let observed_target = EpochTarget {
-                    group_id: status.group_id,
-                    last_epoch: status.last_epoch,
-                    nonce: status.next_nonce,
-                };
-                if active_target.as_ref() != Some(&observed_target) {
-                    let has_work = status.pending_blocks != 0
-                        || self
-                            .runtime
-                            .has_peer_consensus_work_for_target(&observed_target)?;
-                    active_target = has_work.then_some(observed_target);
+                async {
+                    let status = self.runtime.status()?;
+                    let observed_target = EpochTarget {
+                        group_id: status.group_id,
+                        last_epoch: status.last_epoch,
+                        nonce: status.next_nonce,
+                    };
+                    if active_target.as_ref() != Some(&observed_target) {
+                        let has_work = status.pending_blocks != 0
+                            || self
+                                .runtime
+                                .has_peer_consensus_work_for_target(&observed_target)?
+                            || self
+                                .runtime
+                                .has_verified_view_work_for_target(&observed_target)?;
+                        active_target = has_work.then_some(observed_target);
+                    }
+                    match &active_target {
+                        Some(target) => self.drive_consensus_once_for_target(&config, target).await,
+                        None => self.drive_epoch_dissemination_once().await,
+                    }
                 }
-                match &active_target {
-                    Some(target) => self.drive_consensus_once_for_target(&config, target).await,
-                    None => self.drive_epoch_dissemination_once().await,
-                }
+                .await
             } else {
                 self.drive_consensus_once(&config).await
             };
