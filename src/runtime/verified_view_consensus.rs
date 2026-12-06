@@ -10,6 +10,7 @@ use crate::verified_view::{
 use crate::wire::{
     FRAME_PREFIX_BYTES, configured_max_frame_size, encoded_len, wire_request_framed_len,
 };
+use verified_view_commit::{DurableViewDecision, ValidatedViewCandidate};
 use verified_view_log::VerifiedViewLog;
 
 impl NodeRuntime {
@@ -104,18 +105,23 @@ struct ReportWithBlocks {
     blocks: Option<Blocks>,
 }
 
+struct ValidatedViewProposal {
+    proposal: ViewProposal,
+    candidate: ValidatedViewCandidate,
+}
+
 pub(super) struct VerifiedViewConsensus {
     target: EpochTarget,
     committee: BTreeSet<PubKey>,
     log: VerifiedViewLog,
     timeout: Duration,
     deadline: Instant,
-    proposal: Option<ViewProposal>,
+    proposal: Option<ValidatedViewProposal>,
     reports: BTreeMap<u64, BTreeMap<PubKey, ReportWithBlocks>>,
     prepares: Votes,
     commits: Votes,
     portable: BTreeMap<PubKey, Signature>,
-    decided: Option<(ViewQuorum, Epoch)>,
+    decided: Option<DurableViewDecision>,
 }
 
 impl VerifiedViewConsensus {
@@ -163,7 +169,7 @@ impl VerifiedViewConsensus {
                 ..
             } => {
                 if let (Some(prepared), Some(blocks)) = (&report.prepared, &prepared_blocks) {
-                    self.candidate(runtime, &prepared.vote, blocks)?;
+                    self.candidate(runtime, &prepared.vote, blocks.clone())?;
                 }
                 let reports = self.reports.entry(view).or_default();
                 reports.entry(reporter).or_insert(ReportWithBlocks {
@@ -198,8 +204,8 @@ impl VerifiedViewConsensus {
                 self.record_decision(runtime, proof, blocks)?;
             }
             ViewEnvelope::Portable { commit, .. } => {
-                if let Some((proof, _)) = &self.decided
-                    && commit.body.epoch_hash == Some(proof.vote.candidate)
+                if let Some(decision) = &self.decided
+                    && commit.body.epoch_hash == Some(decision.proof().vote.candidate)
                     && let Some(signature) = commit.body.epoch_signature
                 {
                     self.portable
@@ -265,11 +271,11 @@ impl VerifiedViewConsensus {
             if self.proposal.is_none()
                 && let Some(proposal) = self.propose(runtime, view, signer)?
             {
-                self.accept_proposal(runtime, proposal)?;
+                self.accept_validated_proposal(runtime, proposal)?;
             }
             if let Some(proposal) = &self.proposal {
                 outgoing.clear();
-                outgoing.push(ViewEnvelope::Proposal(proposal.clone()));
+                outgoing.push(ViewEnvelope::Proposal(proposal.proposal.clone()));
             }
         }
         if let Some(prepared) = self.log.local_prepare()?.cloned() {
@@ -284,8 +290,9 @@ impl VerifiedViewConsensus {
         }
         if let Some(proposal) = &self.proposal {
             let needed = view_quorum_size(self.committee.len());
+            let vote = &proposal.proposal.vote;
             if self.log.local_commit()?.is_none()
-                && let Some(prepare) = quorum(&proposal.vote, &self.prepares, needed)
+                && let Some(prepare) = quorum(vote, &self.prepares, needed)
             {
                 self.log.seal_commit(&prepare, signer)?;
             }
@@ -299,8 +306,10 @@ impl VerifiedViewConsensus {
                     signature: committed.signature,
                 });
             }
-            if let Some(decision) = quorum(&proposal.vote, &self.commits, needed) {
-                self.record_decision(runtime, decision, proposal.blocks.clone())?;
+            if let Some(proof) = quorum(vote, &self.commits, needed) {
+                let candidate = proposal.candidate.clone();
+                check_decision_transport(&proof, candidate.blocks())?;
+                self.seal_decision(runtime, proof, candidate)?;
                 outgoing.clear();
                 self.drive_portable(runtime, &mut outgoing)?;
             }
@@ -329,15 +338,17 @@ impl VerifiedViewConsensus {
             && let Some(proposal) = self.log.local_prepare_proposal()?.cloned()
         {
             check_candidate_transport(&proposal.vote, &proposal.blocks, &self.committee)?;
-            self.candidate(runtime, &proposal.vote, &proposal.blocks)?;
-            self.proposal = Some(proposal);
+            let candidate = self.candidate(runtime, &proposal.vote, proposal.blocks.clone())?;
+            self.proposal = Some(ValidatedViewProposal {
+                proposal,
+                candidate,
+            });
         }
         if self.decided.is_none()
             && let Some(decision) = self.log.local_decision()?
         {
             check_decision_transport(&decision.proof, &decision.blocks)?;
-            let epoch = self.candidate(runtime, &decision.proof.vote, &decision.blocks)?;
-            self.decided = Some((decision.proof.clone(), epoch));
+            self.decided = runtime.restore_verified_view_decision(&self.log)?;
         }
         Ok(())
     }
@@ -371,7 +382,7 @@ impl VerifiedViewConsensus {
         runtime: &NodeRuntime,
         view: u64,
         signer: &SecretSigner,
-    ) -> Result<Option<ViewProposal>> {
+    ) -> Result<Option<ValidatedViewProposal>> {
         let reports = self.reports.get(&view);
         let (proof, required) = if view == 0 {
             (None, None)
@@ -412,17 +423,21 @@ impl VerifiedViewConsensus {
         if blocks.len() < view_quorum_size(self.committee.len()) {
             return Ok(None);
         }
-        let epoch = runtime.verified_view_candidate(&self.target, blocks.clone())?;
-        if required.is_some_and(|hash| hash != epoch.hash) {
+        let candidate = runtime.verified_view_candidate(&self.target, blocks)?;
+        if required.is_some_and(|hash| hash != candidate.hash()) {
             return Err(BlossomError::InvalidBlockHash);
         }
         let vote = ViewVote {
             epoch: self.target.clone(),
             view,
-            candidate: epoch.hash,
+            candidate: candidate.hash(),
         };
-        check_candidate_transport(&vote, &blocks, &self.committee)?;
-        ViewProposal::sign(vote, blocks, proof, signer).map(Some)
+        check_candidate_transport(&vote, candidate.blocks(), &self.committee)?;
+        let proposal = ViewProposal::sign(vote, candidate.blocks().clone(), proof, signer)?;
+        Ok(Some(ValidatedViewProposal {
+            proposal,
+            candidate,
+        }))
     }
 
     fn accept_proposal(&mut self, runtime: &NodeRuntime, proposal: ViewProposal) -> Result<()> {
@@ -430,25 +445,40 @@ impl VerifiedViewConsensus {
             return Ok(());
         }
         if let Some(accepted) = &self.proposal
-            && accepted.vote.view == proposal.vote.view
+            && accepted.proposal.vote.view == proposal.vote.view
         {
-            return if accepted.vote == proposal.vote {
+            return if accepted.proposal.vote == proposal.vote {
                 Ok(())
             } else {
                 Err(BlossomError::FailedConsensus)
             };
         }
         check_candidate_transport(&proposal.vote, &proposal.blocks, &self.committee)?;
-        self.candidate(runtime, &proposal.vote, &proposal.blocks)?;
-        if proposal.vote.view > self.log.current_view()? {
-            self.enter(runtime, proposal.vote.view)?;
+        let candidate = self.candidate(runtime, &proposal.vote, proposal.blocks.clone())?;
+        self.accept_validated_proposal(
+            runtime,
+            ValidatedViewProposal {
+                proposal,
+                candidate,
+            },
+        )
+    }
+
+    fn accept_validated_proposal(
+        &mut self,
+        runtime: &NodeRuntime,
+        proposal: ValidatedViewProposal,
+    ) -> Result<()> {
+        runtime.check_view_candidate_anchor(&proposal.candidate)?;
+        if proposal.proposal.vote.view > self.log.current_view()? {
+            self.enter(runtime, proposal.proposal.vote.view)?;
         }
         let signer = runtime
             .inner
             .signer
             .as_ref()
             .ok_or(BlossomError::MissingSecretKey)?;
-        self.log.seal_proposal_prepare(&proposal, signer)?;
+        self.log.seal_proposal_prepare(&proposal.proposal, signer)?;
         self.proposal = Some(proposal);
         Ok(())
     }
@@ -459,22 +489,26 @@ impl VerifiedViewConsensus {
         proof: ViewQuorum,
         blocks: Blocks,
     ) -> Result<()> {
-        if let Some((decided, _)) = &self.decided {
-            return if decided.vote.candidate == proof.vote.candidate {
+        if let Some(decided) = &self.decided {
+            return if decided.proof().vote.candidate == proof.vote.candidate {
                 Ok(())
             } else {
                 Err(BlossomError::FailedConsensus)
             };
         }
         check_decision_transport(&proof, &blocks)?;
-        let epoch = self.candidate(runtime, &proof.vote, &blocks)?;
-        let signer = runtime
-            .inner
-            .signer
-            .as_ref()
-            .ok_or(BlossomError::MissingSecretKey)?;
-        self.log.seal_view_decision(&proof, &blocks, signer)?;
-        self.decided = Some((proof, epoch));
+        let candidate = self.candidate(runtime, &proof.vote, blocks)?;
+        self.seal_decision(runtime, proof, candidate)
+    }
+
+    fn seal_decision(
+        &mut self,
+        runtime: &NodeRuntime,
+        proof: ViewQuorum,
+        candidate: ValidatedViewCandidate,
+    ) -> Result<()> {
+        self.decided =
+            Some(runtime.seal_verified_view_decision(&mut self.log, proof, candidate)?);
         Ok(())
     }
 
@@ -483,8 +517,8 @@ impl VerifiedViewConsensus {
         runtime: &NodeRuntime,
         outgoing: &mut Vec<ViewEnvelope>,
     ) -> Result<()> {
-        let (proof, epoch) = self.decided.as_ref().ok_or(BlossomError::FailedConsensus)?;
-        let commit = runtime.reserve_verified_view_commit(proof, &epoch.body.blocks)?;
+        let decision = self.decided.as_ref().ok_or(BlossomError::FailedConsensus)?;
+        let commit = runtime.reserve_verified_view_commit(decision)?;
         let signature = commit
             .body
             .epoch_signature
@@ -494,30 +528,29 @@ impl VerifiedViewConsensus {
             .entry(commit.header.sender)
             .or_insert(signature);
         outgoing.push(ViewEnvelope::Decision {
-            proof: proof.clone(),
-            blocks: epoch.body.blocks.clone(),
+            proof: decision.proof().clone(),
+            blocks: decision.blocks().clone(),
         });
         outgoing.push(ViewEnvelope::Portable {
             epoch: self.target.clone(),
             commit,
         });
         if self.portable.len() >= view_quorum_size(self.committee.len()) {
-            let certified =
-                runtime.verified_view_certificate(epoch.clone(), self.portable.clone())?;
+            let certified = runtime.verified_view_certificate(decision, &self.portable)?;
             runtime.install_verified_view_epoch(certified)?;
         }
         Ok(())
     }
 
-    fn candidate(&self, runtime: &NodeRuntime, vote: &ViewVote, blocks: &Blocks) -> Result<Epoch> {
-        if blocks.len() < view_quorum_size(self.committee.len()) {
-            return Err(BlossomError::FailedConsensus);
-        }
-        let epoch = runtime.verified_view_candidate(&self.target, blocks.clone())?;
-        if epoch.hash != vote.candidate {
-            return Err(BlossomError::InvalidBlockHash);
-        }
-        Ok(epoch)
+    fn candidate(
+        &self,
+        runtime: &NodeRuntime,
+        vote: &ViewVote,
+        blocks: Blocks,
+    ) -> Result<ValidatedViewCandidate> {
+        let candidate = runtime.verified_view_candidate(&self.target, blocks)?;
+        candidate.check_vote(vote)?;
+        Ok(candidate)
     }
 }
 

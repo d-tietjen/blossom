@@ -3,6 +3,7 @@
 use std::io::{ErrorKind, Read};
 
 use super::*;
+use verified_view_commit::CertifiedViewEpoch;
 
 const RECORD_VERSION: u16 = 1;
 const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
@@ -12,6 +13,20 @@ pub(super) struct VerifiedEpochLog {
     count: usize,
     tip: Option<HashType>,
     _exclusive: File,
+}
+
+enum EpochToAppend<'a> {
+    Unchecked(&'a Epoch),
+    CertifiedView(&'a CertifiedViewEpoch),
+}
+
+impl<'a> EpochToAppend<'a> {
+    fn epoch(&self) -> &'a Epoch {
+        match self {
+            Self::Unchecked(epoch) => epoch,
+            Self::CertifiedView(certified) => certified.epoch(),
+        }
+    }
 }
 
 impl VerifiedEpochLog {
@@ -119,12 +134,40 @@ impl VerifiedEpochLog {
         suffix: &[Epoch],
         removal_policy: ConsensusNodeRemovalPolicy,
     ) -> Result<()> {
-        let mut epochs = chain.iter().chain(suffix);
+        self.append_entries(
+            chain.iter().chain(suffix).map(EpochToAppend::Unchecked),
+            removal_policy,
+        )
+    }
+
+    pub(super) fn append_certified_view(
+        &mut self,
+        chain: &[Epoch],
+        certified: &CertifiedViewEpoch,
+        removal_policy: ConsensusNodeRemovalPolicy,
+    ) -> Result<()> {
+        self.append_entries(
+            chain
+                .iter()
+                .map(EpochToAppend::Unchecked)
+                .chain(std::iter::once(EpochToAppend::CertifiedView(certified))),
+            removal_policy,
+        )
+    }
+
+    fn append_entries<'a>(
+        &mut self,
+        mut epochs: impl Iterator<Item = EpochToAppend<'a>>,
+        removal_policy: ConsensusNodeRemovalPolicy,
+    ) -> Result<()> {
         let mut previous = match self.tip {
             Some(tip) => {
-                let previous = epochs.nth(self.count - 1).ok_or_else(|| {
-                    storage_error("candidate history ends before the durable epoch")
-                })?;
+                let previous = epochs
+                    .nth(self.count - 1)
+                    .ok_or_else(|| {
+                        storage_error("candidate history ends before the durable epoch")
+                    })?
+                    .epoch();
                 if previous.hash != tip {
                     return Err(storage_error(
                         "candidate history conflicts with the durable epoch",
@@ -134,9 +177,18 @@ impl VerifiedEpochLog {
             }
             None => None,
         };
-        for epoch in epochs {
-            if let Some(parent) = previous {
-                validate_certified_extension(parent, epoch, removal_policy)?;
+        for entry in epochs {
+            let epoch = entry.epoch();
+            match entry {
+                EpochToAppend::Unchecked(_) => {
+                    if let Some(parent) = previous {
+                        validate_certified_extension(parent, epoch, removal_policy)?;
+                    }
+                }
+                EpochToAppend::CertifiedView(certified) => {
+                    let parent = previous.ok_or(BlossomError::InvalidEpochNonce)?;
+                    certified.check_parent(parent, removal_policy)?;
+                }
             }
             self.write_epoch(epoch)?;
             self.tip = Some(epoch.hash);

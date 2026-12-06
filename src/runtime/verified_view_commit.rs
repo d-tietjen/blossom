@@ -2,7 +2,90 @@
 
 use super::*;
 use crate::state::build_verified_epoch;
-use crate::verified_view::{ViewQuorum, ViewVotePhase};
+use crate::verified_view::{ViewQuorum, ViewVote, view_quorum_size};
+use verified_view_log::VerifiedViewLog;
+
+/// The exact immutable body built from validated blocks for one certified parent.
+#[derive(Clone)]
+pub(super) struct ValidatedViewCandidate {
+    target: EpochTarget,
+    removal_policy: ConsensusNodeRemovalPolicy,
+    epoch: Arc<Epoch>,
+}
+
+impl ValidatedViewCandidate {
+    pub(super) fn hash(&self) -> HashType {
+        self.epoch.hash
+    }
+
+    pub(super) fn blocks(&self) -> &BTreeMap<HashType, Block> {
+        &self.epoch.body.blocks
+    }
+
+    pub(super) fn check_vote(&self, vote: &ViewVote) -> Result<()> {
+        if self.target != vote.epoch {
+            return Err(BlossomError::InvalidEpochNonce);
+        }
+        if self.hash() != vote.candidate {
+            return Err(BlossomError::InvalidBlockHash);
+        }
+        Ok(())
+    }
+
+    fn check_parent(&self, parent: &Epoch, policy: ConsensusNodeRemovalPolicy) -> Result<()> {
+        if self.target != view_target(parent)
+            || self.epoch.body.previous_nonce != Some(parent.body.nonce)
+            || self.removal_policy != policy
+        {
+            return Err(BlossomError::InvalidEpochNonce);
+        }
+        Ok(())
+    }
+}
+
+/// A verified commit quorum and its candidate already retained in the view log.
+pub(super) struct DurableViewDecision {
+    proof: ViewQuorum,
+    candidate: ValidatedViewCandidate,
+}
+
+impl DurableViewDecision {
+    pub(super) fn proof(&self) -> &ViewQuorum {
+        &self.proof
+    }
+
+    pub(super) fn blocks(&self) -> &BTreeMap<HashType, Block> {
+        self.candidate.blocks()
+    }
+}
+
+/// The exact validated body with portable signatures verified against its parent.
+pub(super) struct CertifiedViewEpoch {
+    epoch: Epoch,
+    removal_policy: ConsensusNodeRemovalPolicy,
+}
+
+impl CertifiedViewEpoch {
+    pub(super) fn epoch(&self) -> &Epoch {
+        &self.epoch
+    }
+
+    pub(super) fn check_parent(
+        &self,
+        parent: &Epoch,
+        policy: ConsensusNodeRemovalPolicy,
+    ) -> Result<()> {
+        if self.epoch.body.group_id != parent.body.group_id
+            || self.epoch.body.last_epoch != parent.hash
+            || self.epoch.body.previous_nonce != Some(parent.body.nonce)
+            || self.epoch.body.nonce != parent.body.nonce.new_next()
+            || self.removal_policy != policy
+        {
+            return Err(BlossomError::InvalidEpochNonce);
+        }
+        Ok(())
+    }
+}
 
 impl NodeRuntime {
     pub(crate) fn verified_view_context(&self) -> Result<(EpochTarget, BTreeSet<PubKey>)> {
@@ -32,32 +115,86 @@ impl NodeRuntime {
         Ok(blocks)
     }
 
-    pub(crate) fn verified_view_candidate(
+    pub(super) fn verified_view_candidate(
         &self,
         target: &EpochTarget,
         blocks: BTreeMap<HashType, Block>,
-    ) -> Result<Epoch> {
+    ) -> Result<ValidatedViewCandidate> {
         let state = self.inner.state.read().expect("state lock poisoned");
         let parent = self.verified_view_parent(&state, Some(target))?;
-        self.build_view_candidate(parent, blocks)
+        if blocks.len() < view_quorum_size(parent.body.verifiers.len()) {
+            return Err(BlossomError::FailedConsensus);
+        }
+        Ok(ValidatedViewCandidate {
+            target: target.clone(),
+            removal_policy: self.inner.consensus_node_removal_policy,
+            epoch: Arc::new(self.build_view_candidate(parent, blocks)?),
+        })
     }
 
-    pub(crate) fn reserve_verified_view_commit(
+    pub(super) fn check_view_candidate_anchor(
         &self,
-        decision: &ViewQuorum,
-        blocks: &BTreeMap<HashType, Block>,
+        candidate: &ValidatedViewCandidate,
+    ) -> Result<()> {
+        let state = self.inner.state.read().expect("state lock poisoned");
+        let parent = self.verified_view_parent(&state, Some(&candidate.target))?;
+        candidate.check_parent(parent, self.inner.consensus_node_removal_policy)
+    }
+
+    pub(super) fn seal_verified_view_decision(
+        &self,
+        log: &mut VerifiedViewLog,
+        proof: ViewQuorum,
+        candidate: ValidatedViewCandidate,
+    ) -> Result<DurableViewDecision> {
+        candidate.check_vote(&proof.vote)?;
+        if let Some(sealed) = log.local_decision()? {
+            if sealed.proof.vote.candidate != proof.vote.candidate {
+                return Err(BlossomError::FailedConsensus);
+            }
+            return self
+                .restore_verified_view_decision(log)?
+                .ok_or(BlossomError::FailedConsensus);
+        }
+        self.check_view_candidate_anchor(&candidate)?;
+        let signer = self
+            .inner
+            .signer
+            .as_ref()
+            .ok_or(BlossomError::MissingSecretKey)?;
+        log.seal_view_decision(&proof, candidate.blocks(), signer)?;
+        Ok(DurableViewDecision { proof, candidate })
+    }
+
+    pub(super) fn restore_verified_view_decision(
+        &self,
+        log: &VerifiedViewLog,
+    ) -> Result<Option<DurableViewDecision>> {
+        let Some(sealed) = log.local_decision()? else {
+            return Ok(None);
+        };
+        let proof = &sealed.proof;
+        let candidate = self.verified_view_candidate(&proof.vote.epoch, sealed.blocks.clone())?;
+        candidate.check_vote(&proof.vote)?;
+        Ok(Some(DurableViewDecision {
+            proof: proof.clone(),
+            candidate,
+        }))
+    }
+
+    pub(super) fn reserve_verified_view_commit(
+        &self,
+        decision: &DurableViewDecision,
     ) -> Result<Commit> {
-        let target = &decision.vote.epoch;
+        let target = &decision.candidate.target;
         let state = self.inner.state.read().expect("state lock poisoned");
         let parent = self.verified_view_parent(&state, Some(target))?;
-        let committee = parent.body.verifiers.keys().copied().collect();
-        decision.verify(ViewVotePhase::Commit, target, &committee)?;
-        let epoch = self.build_view_candidate(parent, blocks.clone())?;
-        if decision.vote.candidate != epoch.hash {
-            return Err(BlossomError::InvalidBlockHash);
-        }
+        decision
+            .candidate
+            .check_parent(parent, self.inner.consensus_node_removal_policy)?;
+        let hash = decision.candidate.hash();
         let self_node = &state.self_node;
-        if !committee.contains(&self_node.public_key()) {
+        if !parent.body.verifiers.contains_key(&self_node.public_key()) {
             return Err(BlossomError::UnknownSender);
         }
         let signer = self
@@ -70,7 +207,7 @@ impl NodeRuntime {
         })?;
         let mut log = log.lock().map_err(verified_vote::lock_error)?;
         if let Some(commit) = log.vote_for(target, 0) {
-            if commit.body.epoch_hash != Some(epoch.hash) {
+            if commit.body.epoch_hash != Some(hash) {
                 return Err(BlossomError::FailedConsensus);
             }
             return Ok(commit);
@@ -78,64 +215,69 @@ impl NodeRuntime {
         let body = CommitBody {
             consensus: true,
             signature_tree_insert: None,
-            epoch_hash: Some(epoch.hash),
-            epoch_signature: Some(signer.sign(epoch.hash.as_ref())),
+            epoch_hash: Some(hash),
+            epoch_signature: Some(signer.sign(hash.as_ref())),
         };
         let header = self.signed_header_for_body(self_node, target, 0, MSGKey::Commit, &body)?;
         log.reserve(Commit { header, body })?
             .ok_or(BlossomError::FailedConsensus)
     }
 
-    pub(crate) fn verified_view_certificate(
+    pub(super) fn verified_view_certificate(
         &self,
-        mut epoch: Epoch,
-        shares: BTreeMap<PubKey, Signature>,
-    ) -> Result<Epoch> {
-        let target = EpochTarget {
-            group_id: epoch.body.group_id,
-            last_epoch: epoch.body.last_epoch,
-            nonce: epoch.body.nonce,
-        };
+        decision: &DurableViewDecision,
+        shares: &BTreeMap<PubKey, Signature>,
+    ) -> Result<CertifiedViewEpoch> {
+        let candidate = &decision.candidate;
         let state = self.inner.state.read().expect("state lock poisoned");
-        let parent = self.verified_view_parent(&state, Some(&target))?;
+        let parent = self.verified_view_parent(&state, Some(&candidate.target))?;
+        candidate.check_parent(parent, self.inner.consensus_node_removal_policy)?;
+        let mut epoch = (*candidate.epoch).clone();
         epoch.signatures = shares
-            .into_iter()
+            .iter()
             .map(|(validator, signature)| {
                 let index = parent
                     .body
                     .verifiers
-                    .get_index_from_key(&validator)
+                    .get_index_from_key(validator)
                     .ok_or(BlossomError::UnknownSender)?;
-                Ok((index, signature))
+                Ok((index, signature.clone()))
             })
             .collect::<Result<_>>()?;
-        validate_certified_extension(parent, &epoch, self.inner.consensus_node_removal_policy)?;
-        Ok(epoch)
+        epoch.verify_certificate(parent)?;
+        Ok(CertifiedViewEpoch {
+            epoch,
+            removal_policy: candidate.removal_policy,
+        })
     }
 
-    pub(crate) fn install_verified_view_epoch(&self, epoch: Epoch) -> Result<bool> {
-        self.verified_view_context()?;
-        if self.inner.verified_epoch_log.is_none() {
-            return Err(BlossomError::InvalidConfiguration(
-                "verified views require a durable epoch log".into(),
-            ));
+    pub(super) fn install_verified_view_epoch(
+        &self,
+        certified: CertifiedViewEpoch,
+    ) -> Result<bool> {
+        let mut state = self.inner.state.write().expect("state lock poisoned");
+        let parent = self.verified_view_parent(&state, None)?;
+        let log = self.inner.verified_epoch_log.as_ref().ok_or_else(|| {
+            BlossomError::InvalidConfiguration("verified views require a durable epoch log".into())
+        })?;
+        let policy = self.inner.consensus_node_removal_policy;
+        if let Err(error) = certified.check_parent(parent, policy) {
+            if state
+                .epochchain
+                .epochchain
+                .iter()
+                .any(|epoch| epoch.hash == certified.epoch.hash)
+            {
+                return Ok(false);
+            }
+            return Err(error);
         }
-        let anchor_nonce = epoch
-            .body
-            .previous_nonce
-            .ok_or(BlossomError::InvalidEpochNonce)?;
-        let hash = epoch.hash;
-        let suffix = CertifiedEpochSuffix {
-            version: CERTIFIED_EPOCH_SUFFIX_VERSION,
-            group_id: epoch.body.group_id,
-            anchor_hash: epoch.body.last_epoch,
-            anchor_nonce,
-            epochs: vec![epoch],
-        };
-        match self.catch_up_certified_suffix(suffix) {
-            Err(BlossomError::InvalidEpochNonce) if self.contains_epoch_hash(&hash) => Ok(false),
-            result => result,
-        }
+        log.lock()
+            .map_err(|_| BlossomError::Io("verified epoch log lock poisoned".into()))?
+            .append_certified_view(&state.epochchain.epochchain, &certified, policy)?;
+        state.epochchain.epochchain.push(certified.epoch);
+        drop(state);
+        self.finish_certified_epoch_install()
     }
 
     fn verified_view_parent<'a>(
@@ -206,5 +348,180 @@ fn view_target(parent: &Epoch) -> EpochTarget {
         group_id: parent.body.group_id,
         last_epoch: parent.hash,
         nonce: parent.body.nonce.new_next(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::verified_view::ViewVotePhase;
+    use std::time::Duration;
+
+    fn config(directory: &Path, identity: NodeIdentity) -> RuntimeConfig {
+        RuntimeConfig::new(identity)
+            .with_verified_vote_log_path(directory.join("vote.borsh"))
+            .with_verified_epoch_log_path(directory.join("epochs"))
+            .with_verified_view_log(directory.join("view.borsh"), Duration::from_secs(60))
+    }
+
+    #[test]
+    fn verified_view_reuses_the_exact_durable_decision_and_certificate() {
+        let directory = tempfile::tempdir().unwrap();
+        let identity = NodeIdentity::generate("tcp", "127.0.0.1", 8080);
+        let runtime = NodeRuntime::try_new(config(directory.path(), identity.clone())).unwrap();
+        let signer = runtime.inner.signer.as_ref().unwrap();
+        let (target, committee) = runtime.verified_view_context().unwrap();
+        let parent = runtime.epochchain().epochchain.pop().unwrap();
+        let mut block = Block::empty_with_nonce(target.nonce);
+        block.body.last_epoch = target.last_epoch;
+        block
+            .body
+            .txs
+            .push(crate::Transaction::new(b"verified view"));
+        block.sign_with(signer);
+        let blocks = BTreeMap::from([(block.hash, block)]);
+        let candidate = runtime
+            .verified_view_candidate(&target, blocks.clone())
+            .unwrap();
+
+        let mut invalid_blocks = blocks.clone();
+        invalid_blocks.values_mut().next().unwrap().signature = Signature::default();
+        assert!(
+            runtime
+                .verified_view_candidate(&target, invalid_blocks)
+                .is_err()
+        );
+
+        let mut reference =
+            build_verified_epoch(&parent, blocks, runtime.inner.consensus_node_removal_policy);
+        reference.set_hash();
+        assert_eq!(candidate.hash(), reference.hash);
+        let vote = ViewVote {
+            epoch: target.clone(),
+            view: 0,
+            candidate: reference.hash,
+        };
+        let mut journal = VerifiedViewLog::open(
+            directory.path().join("view.borsh"),
+            &target,
+            &committee,
+            signer,
+        )
+        .unwrap();
+        let invalid_proof = ViewQuorum {
+            vote: vote.clone(),
+            signatures: BTreeMap::from([(signer.public_key(), Signature::default())]),
+        };
+        assert!(
+            runtime
+                .seal_verified_view_decision(&mut journal, invalid_proof, candidate.clone())
+                .is_err()
+        );
+        assert!(journal.local_decision().unwrap().is_none());
+
+        let proof = ViewQuorum {
+            signatures: BTreeMap::from([(
+                signer.public_key(),
+                vote.sign(ViewVotePhase::Commit, signer),
+            )]),
+            vote,
+        };
+        let decision = runtime
+            .seal_verified_view_decision(&mut journal, proof.clone(), candidate)
+            .unwrap();
+        let first = runtime.reserve_verified_view_commit(&decision).unwrap();
+        drop(journal);
+        drop(runtime);
+
+        let runtime = NodeRuntime::try_new(config(directory.path(), identity.clone())).unwrap();
+        let signer = runtime.inner.signer.as_ref().unwrap();
+        let journal = VerifiedViewLog::open(
+            directory.path().join("view.borsh"),
+            &target,
+            &committee,
+            signer,
+        )
+        .unwrap();
+        let decision = runtime
+            .restore_verified_view_decision(&journal)
+            .unwrap()
+            .unwrap();
+        assert_eq!(decision.proof(), &proof);
+        let replay = runtime.reserve_verified_view_commit(&decision).unwrap();
+        assert_eq!(
+            borsh::to_vec(&first).unwrap(),
+            borsh::to_vec(&replay).unwrap()
+        );
+        let signature = replay.body.epoch_signature.unwrap();
+        let shares = BTreeMap::from([(replay.header.sender, signature.clone())]);
+        let invalid_shares = BTreeMap::from([(replay.header.sender, Signature::default())]);
+        assert!(
+            runtime
+                .verified_view_certificate(&decision, &invalid_shares)
+                .is_err()
+        );
+        let certified = runtime
+            .verified_view_certificate(&decision, &shares)
+            .unwrap();
+        let duplicate = runtime
+            .verified_view_certificate(&decision, &shares)
+            .unwrap();
+        let index = parent
+            .body
+            .verifiers
+            .get_index_from_key(&replay.header.sender)
+            .unwrap();
+        reference.signatures.insert(index, signature);
+        validate_certified_extension(
+            &parent,
+            &reference,
+            runtime.inner.consensus_node_removal_policy,
+        )
+        .unwrap();
+        let expected = borsh::to_vec(&reference).unwrap();
+        assert_eq!(borsh::to_vec(certified.epoch()).unwrap(), expected);
+        assert!(runtime.install_verified_view_epoch(certified).unwrap());
+        assert!(!runtime.install_verified_view_epoch(duplicate).unwrap());
+        assert!(matches!(
+            runtime.reserve_verified_view_commit(&decision),
+            Err(BlossomError::InvalidEpochNonce)
+        ));
+        drop(journal);
+        drop(runtime);
+
+        let runtime = NodeRuntime::try_new(config(directory.path(), identity)).unwrap();
+        let stored = runtime.epochchain().epochchain.pop().unwrap();
+        assert_eq!(borsh::to_vec(&stored).unwrap(), expected);
+    }
+
+    #[test]
+    fn verified_view_tick_builds_and_installs_a_local_candidate() {
+        let directory = tempfile::tempdir().unwrap();
+        let identity = NodeIdentity::generate("tcp", "127.0.0.1", 8080);
+        let runtime = NodeRuntime::try_new(config(directory.path(), identity)).unwrap();
+        let target = runtime.next_epoch_target().unwrap();
+        let mut block = Block::empty_with_nonce(target.nonce);
+        block.body.last_epoch = target.last_epoch;
+        block
+            .body
+            .txs
+            .push(crate::Transaction::new(b"local proposal"));
+        runtime.submit_local_block(block).unwrap();
+        assert!(runtime.try_produce_dispatch(0).unwrap().is_some());
+
+        assert!(!runtime.tick_verified_views().unwrap().is_empty());
+        let epochs = runtime.epochchain().epochchain;
+        let [parent, committed] = epochs.as_slice() else {
+            panic!("expected one committed epoch")
+        };
+        assert_eq!(committed.body.nonce, target.nonce);
+        assert_eq!(committed.body.blocks.len(), 1);
+        validate_certified_extension(
+            parent,
+            committed,
+            runtime.inner.consensus_node_removal_policy,
+        )
+        .unwrap();
+        assert_eq!(*runtime.subscribe_epoch_commits().borrow(), target.nonce);
     }
 }

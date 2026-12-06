@@ -90,6 +90,10 @@ impl NodeRuntime {
         self.append_verified_epochs(&state.epochchain, &suffix.epochs)?;
         state.epochchain.epochchain.extend(suffix.epochs);
         drop(state);
+        self.finish_certified_epoch_install()
+    }
+
+    pub(super) fn finish_certified_epoch_install(&self) -> Result<bool> {
         self.persist_snapshot()?;
         self.publish_epoch_commit()?;
         let next_target = self.next_epoch_target()?;
