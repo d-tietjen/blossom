@@ -519,7 +519,9 @@ impl NodeRuntime {
         })?
     }
 
-    pub(crate) fn retry_verified_epoch_publication(&self) -> Result<()> {
+    /// Retries publication of an installed verified epoch.
+    /// This finishes durable epoch storage and updates the local commit and membership watches.
+    pub fn retry_verified_epoch_publication(&self) -> Result<()> {
         if self.inner.verified_epoch_log.is_none() {
             return Ok(());
         }
