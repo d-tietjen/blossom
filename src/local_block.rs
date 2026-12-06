@@ -160,6 +160,16 @@ impl LocalBlock {
         Ok(())
     }
 
+    pub(crate) fn discard_stale_heads(&mut self, nonce: Nonce) {
+        while self
+            .block_deque
+            .front()
+            .is_some_and(|block| block.body.nonce < nonce)
+        {
+            self.block_deque.pop_front();
+        }
+    }
+
     pub fn dequeue_block(
         &mut self,
         validator: Option<PubKey>,
@@ -167,28 +177,23 @@ impl LocalBlock {
         nonce: Nonce,
         _round: u8,
     ) -> Result<Option<Block>> {
-        while let Some(block) = self.block_deque.front() {
-            if block.body.nonce.value() < nonce.value() {
-                self.block_deque.pop_front();
-                continue;
-            }
-            if block.body.nonce.value() > nonce.value() {
-                let actual = block.body.nonce;
-                return Err(BlossomError::InvalidBlockNonce {
-                    expected: nonce,
-                    actual,
-                });
-            }
-            if block.body.last_epoch != last_epoch {
-                return Err(BlossomError::InvalidBlockLastEpoch);
-            }
-            if validator.is_some_and(|validator| block.body.validator != validator) {
-                return Err(BlossomError::UnknownSender);
-            }
-            return Ok(self.block_deque.pop_front());
+        self.discard_stale_heads(nonce);
+        let Some(block) = self.block_deque.front() else {
+            return Ok(None);
+        };
+        if block.body.nonce > nonce {
+            return Err(BlossomError::InvalidBlockNonce {
+                expected: nonce,
+                actual: block.body.nonce,
+            });
         }
-
-        Ok(None)
+        if block.body.last_epoch != last_epoch {
+            return Err(BlossomError::InvalidBlockLastEpoch);
+        }
+        if validator.is_some_and(|validator| block.body.validator != validator) {
+            return Err(BlossomError::UnknownSender);
+        }
+        Ok(self.block_deque.pop_front())
     }
 
     pub fn contains_nonce(&self, nonce: Nonce) -> bool {

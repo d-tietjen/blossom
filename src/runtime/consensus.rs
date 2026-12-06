@@ -1486,6 +1486,8 @@ impl NodeRuntime {
                     .local_blocks
                     .write()
                     .expect("block lock poisoned");
+                // Catch-up can leave stale queued blocks in front of open work.
+                local_blocks.discard_stale_heads(target.nonce);
                 // Prefill/round zero seals this epoch's own block exactly
                 // once. Requests arriving during later rounds stay queued
                 // for the next epoch rather than being discarded when the
