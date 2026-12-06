@@ -1,5 +1,6 @@
 //! Append-only durable storage for certified verified epochs.
 
+use std::collections::VecDeque;
 use std::io::{ErrorKind, Read};
 
 use super::*;
@@ -11,7 +12,6 @@ const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
 
 pub(super) struct VerifiedEpochLog {
     directory: PathBuf,
-    tip: Option<HashType>,
     records: Vec<RecordDigest>,
     _exclusive: File,
 }
@@ -20,6 +20,7 @@ pub(super) struct VerifiedEpochLog {
 struct RecordDigest {
     encoded_len: usize,
     sha256: [u8; 32],
+    epoch_hash: HashType,
 }
 
 /// A bounded copy of archive metadata; reading it requires no runtime locks.
@@ -103,7 +104,13 @@ impl VerifiedEpochLog {
         genesis: &Epoch,
         snapshot: Option<EpochChain>,
         removal_policy: ConsensusNodeRemovalPolicy,
+        bounded_history: Option<NonZeroUsize>,
     ) -> Result<(Self, EpochChain)> {
+        if bounded_history.is_some() && snapshot.is_some() {
+            return Err(storage_error(
+                "bounded verified history cannot be seeded from a snapshot",
+            ));
+        }
         validate_genesis_anchor(genesis, genesis.body.group_id)?;
         let expected_genesis = encode_record(genesis)?;
         let directory = create_directory(directory)?;
@@ -115,7 +122,7 @@ impl VerifiedEpochLog {
             .open(directory.join(".lock"))
             .map_err(storage_error)?;
         exclusive.try_lock().map_err(storage_error)?;
-        let mut paths = Vec::new();
+        let mut record_count = 0usize;
         for entry in fs::read_dir(&directory).map_err(storage_error)? {
             let entry = entry.map_err(storage_error)?;
             let path = entry.path();
@@ -125,21 +132,30 @@ impl VerifiedEpochLog {
             if !entry.file_type().map_err(storage_error)?.is_file() {
                 return Err(storage_error("epoch record is not a regular file"));
             }
-            paths.push(path);
+            record_count = record_count
+                .checked_add(1)
+                .ok_or_else(|| storage_error("too many epoch records"))?;
         }
-        paths.sort_unstable();
 
-        let mut recovered: Vec<Epoch> = Vec::with_capacity(paths.len());
-        let mut records = Vec::with_capacity(paths.len());
-        for (index, path) in paths.into_iter().enumerate() {
+        let mut recovered: Vec<Epoch> = Vec::with_capacity(if bounded_history.is_some() {
+            0
+        } else {
+            record_count
+        });
+        let mut bounded_tail =
+            bounded_history.map(|limit| VecDeque::with_capacity(limit.get().min(record_count)));
+        let mut records = Vec::with_capacity(record_count);
+        for index in 0..record_count {
             let nonce = Nonce::new(index as u64);
-            if path != record_path(&directory, nonce) {
-                return Err(storage_error("epoch records are not contiguous"));
-            }
-            let file = File::open(path).map_err(storage_error)?;
+            let file = File::open(record_path(&directory, nonce))
+                .map_err(|_| storage_error("epoch records are not contiguous"))?;
             let bytes = read_record(&file)?;
             let epoch = decode_record(&bytes, nonce)?;
-            match recovered.last() {
+            match bounded_tail
+                .as_ref()
+                .and_then(VecDeque::back)
+                .or_else(|| recovered.last())
+            {
                 Some(previous) => validate_certified_extension(previous, &epoch, removal_policy)?,
                 None if bytes != expected_genesis => {
                     return Err(storage_error(
@@ -151,19 +167,41 @@ impl VerifiedEpochLog {
             records.push(RecordDigest {
                 encoded_len: bytes.len(),
                 sha256: Sha256::digest(&bytes).into(),
+                epoch_hash: epoch.hash,
             });
-            recovered.push(epoch);
+            if let (Some(tail), Some(limit)) = (&mut bounded_tail, bounded_history) {
+                tail.push_back(epoch);
+                if tail.len() > limit.get() {
+                    tail.pop_front();
+                }
+            } else {
+                recovered.push(epoch);
+            }
         }
-        if !recovered.is_empty() {
+        if let Some(tail) = bounded_tail {
+            recovered = tail.into_iter().collect();
+        }
+        if record_count != 0 {
             // An earlier append can fail after rename but before directory sync.
             sync_directory(&directory)?;
         }
         let mut log = Self {
             directory,
-            tip: recovered.last().map(|epoch| epoch.hash),
             records,
             _exclusive: exclusive,
         };
+        if bounded_history.is_some() {
+            if recovered.is_empty() {
+                log.append_missing(&[genesis.clone()], &[], removal_policy)?;
+                recovered.push(genesis.clone());
+            }
+            return Ok((
+                log,
+                EpochChain {
+                    epochchain: recovered,
+                },
+            ));
+        }
         if let Some(snapshot) = snapshot {
             let first = snapshot
                 .epochchain
@@ -240,15 +278,29 @@ impl VerifiedEpochLog {
                 .count()
                 .checked_sub(1)
                 .ok_or_else(|| storage_error("epoch archive is missing genesis"))?;
+            let resident_start = installed
+                .first()
+                .ok_or_else(|| storage_error("installed history has no resident head"))?
+                .body
+                .nonce
+                .value() as usize;
             let parent = installed
-                .get(parent_index)
+                .get(
+                    parent_index.checked_sub(resident_start).ok_or_else(|| {
+                        storage_error("durable parent is outside resident history")
+                    })?,
+                )
                 .ok_or_else(|| storage_error("installed history ends before the durable epoch"))?;
-            if Some(parent.hash) != self.tip || parent.body.nonce.value() != parent_index as u64 {
+            if Some(parent.hash) != self.tip() || parent.body.nonce.value() != parent_index as u64 {
                 return Err(storage_error(
                     "installed history conflicts with the durable epoch",
                 ));
             }
-            let Some(next) = installed.get(self.count()) else {
+            let Some(next) = self
+                .count()
+                .checked_sub(resident_start)
+                .and_then(|offset| installed.get(offset))
+            else {
                 return Ok(None);
             };
             if next.body.group_id != parent.body.group_id
@@ -271,7 +323,7 @@ impl VerifiedEpochLog {
         mut epochs: impl Iterator<Item = EpochToAppend<'a>>,
         removal_policy: ConsensusNodeRemovalPolicy,
     ) -> Result<()> {
-        let mut previous = match self.tip {
+        let mut previous = match self.tip() {
             Some(tip) => {
                 let previous = epochs
                     .nth(self.count() - 1)
@@ -309,7 +361,6 @@ impl VerifiedEpochLog {
 
     fn append_record(&mut self, epoch: &Epoch) -> Result<()> {
         let record = self.write_epoch(epoch)?;
-        self.tip = Some(epoch.hash);
         self.records.push(record);
         Ok(())
     }
@@ -331,6 +382,7 @@ impl VerifiedEpochLog {
                 Ok(RecordDigest {
                     encoded_len: bytes.len(),
                     sha256: Sha256::digest(&bytes).into(),
+                    epoch_hash: epoch.hash,
                 })
             }
             Ok(_) => Err(storage_error("epoch record is not a regular file")),
@@ -354,6 +406,7 @@ impl VerifiedEpochLog {
                     encoded_len,
                     sha256: sha256
                         .ok_or_else(|| storage_error("epoch serialization produced no digest"))?,
+                    epoch_hash: epoch.hash,
                 })
             }
             Err(error) => Err(storage_error(error)),
@@ -392,6 +445,21 @@ impl VerifiedEpochLog {
 
     pub(super) fn count(&self) -> usize {
         self.records.len()
+    }
+
+    fn tip(&self) -> Option<HashType> {
+        self.records.last().map(|record| record.epoch_hash)
+    }
+
+    pub(super) fn hash_at(&self, nonce: Nonce) -> Option<HashType> {
+        usize::try_from(nonce.value())
+            .ok()
+            .and_then(|index| self.records.get(index))
+            .map(|record| record.epoch_hash)
+    }
+
+    pub(super) fn contains_hash(&self, hash: &HashType) -> bool {
+        self.records.iter().any(|record| record.epoch_hash == *hash)
     }
 }
 
@@ -791,6 +859,216 @@ mod tests {
             runtime.certified_epoch_suffix(genesis.hash, genesis.body.nonce, 3),
             Err(BlossomError::Io(_))
         ));
+    }
+
+    #[test]
+    fn bounded_history_evicts_archived_bodies_and_reopens_old_catch_up() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("epochs");
+        let marker = temp.path().join("activation");
+        let identity = NodeIdentity::generate("tcp", "127.0.0.1", 8080);
+        let configure = |initialize| {
+            RuntimeConfig::new(identity.clone())
+                .with_verified_epoch_log_path(&directory)
+                .with_confirmed_only_signing(
+                    &marker,
+                    std::time::Duration::from_secs(60),
+                    initialize,
+                )
+                .with_background_verified_storage(NonZeroU64::new(4).unwrap())
+                .with_bounded_verified_history(NonZeroUsize::new(2).unwrap())
+        };
+        let runtime = NodeRuntime::try_new(configure(true)).unwrap();
+        let genesis = runtime.epochchain().epochchain.pop().unwrap();
+        let signer = identity.signer().unwrap();
+        let mut parent = genesis.clone();
+        let mut hashes = Vec::new();
+        for _ in 0..4 {
+            let mut epoch = crate::state::build_verified_epoch(
+                &parent,
+                BTreeMap::new(),
+                ConsensusNodeRemovalPolicy::disabled(),
+            );
+            epoch.set_hash();
+            let rank = parent
+                .body
+                .verifiers
+                .get_index_from_key(&signer.public_key())
+                .unwrap();
+            epoch
+                .signatures
+                .insert(rank, signer.sign(epoch.hash.as_ref()));
+            assert!(
+                runtime
+                    .catch_up_certified_suffix(CertifiedEpochSuffix {
+                        version: CERTIFIED_EPOCH_SUFFIX_VERSION,
+                        group_id: genesis.body.group_id,
+                        anchor_hash: parent.hash,
+                        anchor_nonce: parent.body.nonce,
+                        epochs: vec![epoch.clone()],
+                    })
+                    .unwrap()
+            );
+            assert!(runtime.epochchain().epochchain.len() <= 2);
+            assert!(runtime.flush_verified_epoch_archive().unwrap());
+            assert_eq!(runtime.epochchain().epochchain.len(), 1);
+            hashes.push(epoch.hash);
+            parent = epoch;
+        }
+        assert_eq!(runtime.epochchain().epochchain[0].hash, hashes[3]);
+        assert_eq!(
+            runtime
+                .epoch_by_nonce(genesis.body.nonce)
+                .unwrap()
+                .unwrap()
+                .hash,
+            genesis.hash
+        );
+        assert_eq!(runtime.snapshot().unwrap().epochchain.epochchain.len(), 5);
+        let suffix = runtime
+            .certified_epoch_suffix(genesis.hash, genesis.body.nonce, 4)
+            .unwrap();
+        assert_eq!(
+            suffix
+                .epochs
+                .iter()
+                .map(|epoch| epoch.hash)
+                .collect::<Vec<_>>(),
+            hashes
+        );
+        drop(runtime);
+
+        let reopened = NodeRuntime::try_new(configure(false)).unwrap();
+        assert_eq!(reopened.epochchain().epochchain.len(), 2);
+        assert_eq!(reopened.status().unwrap().last_epoch, hashes[3]);
+        let page = reopened
+            .certified_epoch_suffix(genesis.hash, genesis.body.nonce, 4)
+            .unwrap();
+        assert_eq!(
+            page.epochs
+                .iter()
+                .map(|epoch| epoch.hash)
+                .collect::<Vec<_>>(),
+            hashes
+        );
+        assert_eq!(
+            reopened
+                .try_epochchain_range(genesis.body.nonce, 5)
+                .unwrap()
+                .epochchain
+                .len(),
+            5
+        );
+        let oldest_path = record_path(&directory, genesis.body.nonce);
+        let original = fs::read(&oldest_path).unwrap();
+        let mut altered = original.clone();
+        *altered.last_mut().unwrap() ^= 1;
+        fs::write(&oldest_path, altered).unwrap();
+        assert!(matches!(
+            reopened.epoch_by_nonce(genesis.body.nonce),
+            Err(BlossomError::Io(message)) if message.contains("changed after validation")
+        ));
+        fs::write(oldest_path, original).unwrap();
+    }
+
+    #[test]
+    fn bounded_history_rejects_oversized_suffix_without_partial_publication() {
+        let temp = tempfile::tempdir().unwrap();
+        let identity = NodeIdentity::generate("tcp", "127.0.0.1", 8080);
+        let source = NodeRuntime::new(RuntimeConfig::new(identity.clone()));
+        for payload in [b"one".as_slice(), b"two", b"three"] {
+            commit(&source, payload);
+        }
+        let chain = source.epochchain().epochchain;
+        let genesis = &chain[0];
+        let runtime = NodeRuntime::try_new(
+            RuntimeConfig::new(identity)
+                .with_verified_epoch_log_path(temp.path().join("epochs"))
+                .with_confirmed_only_signing(
+                    temp.path().join("activation"),
+                    std::time::Duration::from_secs(60),
+                    true,
+                )
+                .with_background_verified_storage(NonZeroU64::new(4).unwrap())
+                .with_bounded_verified_history(NonZeroUsize::new(2).unwrap()),
+        )
+        .unwrap();
+        let suffix = |anchor: &Epoch, epochs: Vec<Epoch>| CertifiedEpochSuffix {
+            version: CERTIFIED_EPOCH_SUFFIX_VERSION,
+            group_id: genesis.body.group_id,
+            anchor_hash: anchor.hash,
+            anchor_nonce: anchor.body.nonce,
+            epochs,
+        };
+        let commits = runtime.subscribe_epoch_commits();
+        assert!(matches!(
+            runtime.catch_up_certified_suffix(suffix(genesis, chain[1..].to_vec())),
+            Err(BlossomError::VerifiedArchiveBackpressure {
+                available: 1,
+                requested: 3
+            })
+        ));
+        assert_eq!(
+            runtime.status().unwrap().last_epoch_nonce,
+            genesis.body.nonce
+        );
+        assert_eq!(runtime.epochchain().epochchain.len(), 1);
+        assert_eq!(*commits.borrow(), genesis.body.nonce);
+        assert!(
+            runtime
+                .catch_up_certified_suffix(suffix(genesis, vec![chain[1].clone()]))
+                .unwrap()
+        );
+        assert_eq!(
+            runtime.status().unwrap().last_epoch_nonce,
+            chain[1].body.nonce
+        );
+        assert!(matches!(
+            runtime.catch_up_certified_suffix(suffix(&chain[1], chain[2..].to_vec())),
+            Err(BlossomError::VerifiedArchiveBackpressure {
+                available: 0,
+                requested: 2
+            })
+        ));
+        assert_eq!(
+            runtime.status().unwrap().last_epoch_nonce,
+            chain[1].body.nonce
+        );
+        assert!(runtime.flush_verified_epoch_archive().unwrap());
+        assert_eq!(runtime.certified_epoch_ingress_capacity().unwrap(), 1);
+        assert_eq!(*commits.borrow(), chain[1].body.nonce);
+        assert!(matches!(
+            runtime.catch_up_certified_suffix(suffix(&chain[1], chain[2..].to_vec())),
+            Err(BlossomError::VerifiedArchiveBackpressure {
+                available: 1,
+                requested: 2
+            })
+        ));
+        assert_eq!(
+            runtime.status().unwrap().last_epoch_nonce,
+            chain[1].body.nonce
+        );
+        assert_eq!(*commits.borrow(), chain[1].body.nonce);
+        assert!(
+            runtime
+                .catch_up_certified_suffix(suffix(&chain[1], vec![chain[2].clone()]))
+                .unwrap()
+        );
+        assert_eq!(
+            runtime.status().unwrap().last_epoch_nonce,
+            chain[2].body.nonce
+        );
+        assert!(runtime.flush_verified_epoch_archive().unwrap());
+        assert!(
+            runtime
+                .catch_up_certified_suffix(suffix(&chain[2], vec![chain[3].clone()]))
+                .unwrap()
+        );
+        assert_eq!(
+            runtime.status().unwrap().last_epoch_nonce,
+            chain[3].body.nonce
+        );
+        assert!(runtime.epochchain().epochchain.len() <= 2);
     }
 
     #[test]

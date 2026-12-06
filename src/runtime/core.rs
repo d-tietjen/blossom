@@ -877,6 +877,13 @@ impl NodeRuntime {
                 "background verified storage requires confirmed-only verified consensus and an epoch archive".into(),
             ));
         }
+        if let Some(limit) = config.bounded_verified_history
+            && (limit.get() < 2 || config.background_verified_storage.is_none())
+        {
+            return Err(BlossomError::InvalidConfiguration(
+                "bounded verified history requires at least two resident epochs and confirmed-only background verified storage".into(),
+            ));
+        }
         let signer = config.self_node.signer().ok();
         config.self_node = config.self_node.public_only();
         let requested_group_id = config.group_id;
@@ -952,6 +959,7 @@ impl NodeRuntime {
                 &genesis,
                 config.epochchain.take(),
                 config.consensus_node_removal_policy,
+                config.bounded_verified_history,
             )?;
             if activation.is_none() {
                 reject_background_signer_guard(&path)?;
@@ -1194,6 +1202,7 @@ impl NodeRuntime {
                 verified_vote_log,
                 verified_epoch_log,
                 background_verified_storage: config.background_verified_storage,
+                bounded_verified_history: config.bounded_verified_history,
                 verified_epoch_archive_tx,
                 verified_views,
                 confirmed_only_signer,
@@ -1728,14 +1737,16 @@ impl NodeRuntime {
         let mut commits = self.subscribe_epoch_commits();
         let wait = async {
             loop {
-                if (self.inner.verified_epoch_log.is_none() || *commits.borrow() >= nonce)
-                    && let Some(epoch) = self
-                        .epochchain()
-                        .epochchain
-                        .into_iter()
-                        .find(|epoch| epoch.body.nonce == nonce)
-                {
-                    return Ok(epoch);
+                if self.inner.verified_epoch_log.is_none() || *commits.borrow() >= nonce {
+                    let runtime = self.clone();
+                    let epoch = tokio::task::spawn_blocking(move || runtime.epoch_by_nonce(nonce))
+                        .await
+                        .map_err(|error| {
+                            BlossomError::Io(format!("epoch lookup task failed: {error}"))
+                        })??;
+                    if let Some(epoch) = epoch {
+                        return Ok(epoch);
+                    }
                 }
                 commits.changed().await.map_err(|_| {
                     BlossomError::ExternalService(
