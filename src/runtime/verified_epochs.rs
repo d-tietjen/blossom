@@ -86,6 +86,10 @@ impl VerifiedEpochLog {
             }
             recovered.push(epoch);
         }
+        if !recovered.is_empty() {
+            // An earlier append can fail after rename but before directory sync.
+            sync_directory(&directory)?;
+        }
         let mut log = Self {
             directory,
             count: recovered.len(),
@@ -200,12 +204,11 @@ impl VerifiedEpochLog {
 
     fn write_epoch(&self, epoch: &Epoch) -> Result<()> {
         let path = record_path(&self.directory, epoch.body.nonce);
-        let bytes = encode_record(epoch)?;
         match fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.is_file() => {
                 // A previous rename may have succeeded before a directory sync failed.
                 let file = File::open(&path).map_err(storage_error)?;
-                if read_record(&file)? != bytes {
+                if read_record(&file)? != encode_record(epoch)? {
                     return Err(storage_error(
                         "existing epoch record has different contents",
                     ));
@@ -215,8 +218,12 @@ impl VerifiedEpochLog {
             }
             Ok(_) => Err(storage_error("epoch record is not a regular file")),
             Err(error) if error.kind() == ErrorKind::NotFound => {
+                let record = (RECORD_VERSION, epoch);
+                if borsh::object_length(&record).map_err(storage_error)? > MAX_RECORD_BYTES {
+                    return Err(storage_error("epoch record exceeds the length limit"));
+                }
                 snapshot::write_runtime_file_atomic(&path, |writer| {
-                    writer.write_all(&bytes).map_err(storage_error)
+                    BorshSerialize::serialize(&record, writer).map_err(storage_error)
                 })
             }
             Err(error) => Err(storage_error(error)),
