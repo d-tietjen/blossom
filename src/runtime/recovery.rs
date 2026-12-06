@@ -191,8 +191,8 @@ impl NodeRuntime {
                 return Err(BlossomError::InvalidEpochNonce);
             }
             if anchor_nonce >= first.body.nonce
-                && !resident_epoch(chain, anchor_nonce)
-                    .is_some_and(|anchor| anchor.hash == anchor_hash)
+                && resident_epoch(chain, anchor_nonce)
+                    .is_none_or(|anchor| anchor.hash != anchor_hash)
             {
                 return Err(BlossomError::InvalidEpochNonce);
             }
@@ -223,10 +223,10 @@ impl NodeRuntime {
                 }
                 log.detached_range(anchor_index, 1, usize::MAX)?
             };
-            if !anchor_record
+            if anchor_record
                 .read()?
                 .first()
-                .is_some_and(|epoch| epoch.hash == anchor_hash)
+                .is_none_or(|epoch| epoch.hash != anchor_hash)
             {
                 return Err(BlossomError::InvalidEpochNonce);
             }

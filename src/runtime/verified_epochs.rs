@@ -192,7 +192,7 @@ impl VerifiedEpochLog {
         };
         if bounded_history.is_some() {
             if recovered.is_empty() {
-                log.append_missing(&[genesis.clone()], &[], removal_policy)?;
+                log.append_missing(std::slice::from_ref(genesis), &[], removal_policy)?;
                 recovered.push(genesis.clone());
             }
             return Ok((
