@@ -498,13 +498,13 @@ mod tests {
                 block.body.last_epoch = target.last_epoch;
                 block.body.txs = vec![
                     crate::Transaction::new(b"abcd"),
-                    crate::Transaction::new(if index == 0 {
+                    crate::Transaction::new(if index < 2 {
                         extra_writer_payload
                     } else {
                         b"efgh"
                     }),
                 ];
-                if index == 0 {
+                if index < 2 {
                     block.set_application_state(extra_writer_state).unwrap();
                 }
                 block.sign_with(&writer.signer().unwrap());
@@ -513,7 +513,7 @@ mod tests {
             .collect();
         let legal_block = blocks
             .values()
-            .find(|block| block.body.validator == writers[1].public_key())
+            .find(|block| block.body.validator == writers[2].public_key())
             .unwrap();
         // Leave room for the payload-only case to exceed its own limit without
         // exceeding the block limit. The metadata-only case adds two bytes.
@@ -543,14 +543,13 @@ mod tests {
                 }
                 _ => None,
             })
-            .expect("five admissible writers form a proposal");
-        assert_eq!(proposal.blocks.len(), 5);
-        assert!(
-            proposal
-                .blocks
-                .values()
-                .all(|block| { block.body.validator != writers[0].public_key() })
-        );
+            .expect("four admissible writers form a proposal");
+        assert_eq!(proposal.blocks.len(), 4);
+        assert!(proposal.blocks.values().all(|block| {
+            !writers[..2]
+                .iter()
+                .any(|writer| writer.public_key() == block.body.validator)
+        }));
 
         let mut inadmissible = build_verified_epoch(
             &parent,

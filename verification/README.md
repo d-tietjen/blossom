@@ -93,6 +93,13 @@ Current result: direct Apalache checks pass for both TLA+ invariants.
 
 ### Verified view changes
 
+Verified Views use at least two-thirds of the committee. For six validators,
+four votes guarantee an honest overlap when at most one validator is Byzantine.
+Activate this rule uniformly across the signing validators at a certified epoch
+boundary. Older builds still require five live votes and reject four-vote view
+proofs, including in recovered journals. Retain the signing state during the
+transition.
+
 `BlossomVerifiedViews.tla` models one epoch across two views with four
 validators, one of which can equivocate. It checks that conflicting candidates
 cannot both obtain commit certificates. The model assumes authenticated votes,

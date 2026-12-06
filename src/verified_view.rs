@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use borsh::{BorshDeserialize, BorshSerialize};
 use serde::{Deserialize, Serialize};
 
+use crate::algorithm::supermajority_count;
 use crate::crypto::{PubKey, SecretSigner, Signature, verify_batch};
 use crate::error::{BlossomError, Result};
 use crate::hash::HashType;
@@ -73,7 +74,7 @@ pub struct ViewQuorum {
 }
 
 impl ViewQuorum {
-    /// Verifies a strict two-thirds quorum in the specified phase and epoch.
+    /// Verifies an at-least-two-thirds quorum in the specified phase and epoch.
     pub fn verify(
         &self,
         phase: ViewVotePhase,
@@ -204,10 +205,10 @@ impl ViewChangeCertificate {
     }
 }
 
-/// The number of votes needed by a verified view under fewer than one-third
-/// Byzantine validators. For a four-validator committee this returns three.
+/// The at-least-two-thirds threshold under fewer than one-third Byzantine
+/// validators. A six-validator committee requires four.
 pub fn view_quorum_size(committee_size: usize) -> usize {
-    committee_size - committee_size.saturating_sub(1) / 3
+    supermajority_count(committee_size)
 }
 
 fn require_quorum(committee_size: usize, count: usize) -> Result<()> {
@@ -240,7 +241,7 @@ mod tests {
 
     #[test]
     fn highest_prepared_candidate_survives_view_change() {
-        let signers = (0..4)
+        let signers = (0..6)
             .map(|_| SecretSigner::new(&Keypair::generate().secret))
             .collect::<Vec<_>>();
         let committee = signers.iter().map(SecretSigner::public_key).collect();
@@ -255,7 +256,7 @@ mod tests {
                 view,
                 candidate: HashType::hash(candidate),
             };
-            let signatures = signers[..3]
+            let signatures = signers[..4]
                 .iter()
                 .map(|signer| {
                     (
@@ -268,15 +269,46 @@ mod tests {
         };
         let older = prepared(1, b"first");
         let latest = prepared(2, b"second");
+        latest
+            .verify(ViewVotePhase::Prepare, &epoch, &committee)
+            .unwrap();
+        let mut short = latest.clone();
+        assert!(short.signatures.pop_first().is_some());
+        assert!(
+            short
+                .verify(ViewVotePhase::Prepare, &epoch, &committee)
+                .is_err()
+        );
         assert!(
             latest
                 .verify(ViewVotePhase::Commit, &epoch, &committee)
                 .is_err()
         );
+        let mut commit = ViewQuorum {
+            vote: latest.vote.clone(),
+            signatures: signers[..4]
+                .iter()
+                .map(|signer| {
+                    (
+                        signer.public_key(),
+                        latest.vote.sign(ViewVotePhase::Commit, signer),
+                    )
+                })
+                .collect(),
+        };
+        commit
+            .verify(ViewVotePhase::Commit, &epoch, &committee)
+            .unwrap();
+        assert!(commit.signatures.pop_first().is_some());
+        assert!(
+            commit
+                .verify(ViewVotePhase::Commit, &epoch, &committee)
+                .is_err()
+        );
         let latest_hash = latest.vote.candidate;
-        let reports = signers[..3]
+        let reports = signers[..4]
             .iter()
-            .zip([Some(older), None, Some(latest)])
+            .zip([Some(older), None, Some(latest), None])
             .map(|(signer, proof)| {
                 (
                     signer.public_key(),
@@ -284,7 +316,7 @@ mod tests {
                 )
             })
             .collect();
-        let certificate = ViewChangeCertificate {
+        let mut certificate = ViewChangeCertificate {
             epoch: epoch.clone(),
             view: 3,
             reports,
@@ -298,6 +330,12 @@ mod tests {
         assert!(
             certificate
                 .required_candidate(&epoch, 4, &committee)
+                .is_err()
+        );
+        assert!(certificate.reports.pop_first().is_some());
+        assert!(
+            certificate
+                .required_candidate(&epoch, 3, &committee)
                 .is_err()
         );
     }

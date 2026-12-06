@@ -246,7 +246,7 @@ impl VerifiedViewConsensus {
                     report,
                     blocks: prepared_blocks,
                 });
-                let faults = self.committee.len() - view_quorum_size(self.committee.len());
+                let faults = byzantine_fault_bound(self.committee.len());
                 if reports.len() > faults && view > current && self.decided.is_none() {
                     self.enter(runtime, view)?;
                 }
@@ -1011,6 +1011,43 @@ mod tests {
     }
 
     #[test]
+    fn six_validator_view_join_still_requires_two_reports() {
+        let writers: Vec<_> = (8000..8006)
+            .map(|port| NodeIdentity::generate("tcp", "127.0.0.1", port))
+            .collect();
+        let mut config = RuntimeConfig::new(writers[0].clone());
+        config.genesis = Some(genesis_epoch(writers.iter().cloned()));
+        let runtime = NodeRuntime::try_new(config).unwrap();
+        let (target, committee) = runtime.verified_view_context().unwrap();
+        let signer = writers[0].signer().unwrap();
+        let log = VerifiedViewLog::in_memory(&target, &committee, &signer).unwrap();
+        let mut consensus = VerifiedViewConsensus::new(
+            target.clone(),
+            committee,
+            log,
+            Duration::from_secs(2),
+            Duration::ZERO,
+        );
+
+        for (writer, expected_view) in writers[1..3].iter().zip([0, 1]) {
+            let reporter = writer.signer().unwrap();
+            consensus
+                .receive(
+                    &runtime,
+                    ViewEnvelope::ViewChange {
+                        epoch: target.clone(),
+                        view: 1,
+                        reporter: reporter.public_key(),
+                        report: ViewChangeReport::sign(&target, 1, None, &reporter),
+                        prepared_blocks: None,
+                    },
+                )
+                .unwrap();
+            assert_eq!(consensus.log.current_view().unwrap(), expected_view);
+        }
+    }
+
+    #[test]
     fn proposal_grace_waits_only_for_a_fresh_partial_writer_quorum() {
         let keys: Vec<_> = (0..6).map(|_| crate::Keypair::generate()).collect();
         let committee = keys.iter().map(|key| key.public).collect();
@@ -1025,30 +1062,30 @@ mod tests {
             VerifiedViewConsensus::new(target, committee, log, Duration::from_secs(2), grace);
         let deadline = consensus.deadline;
         let now = Instant::now();
-        assert!(!consensus.proposal_writers_ready(4, false, now));
+        assert!(!consensus.proposal_writers_ready(3, false, now));
         assert!(consensus.partial_writers_since.is_none());
 
         let first_quorum = now + Duration::from_millis(50);
-        assert!(!consensus.proposal_writers_ready(5, false, first_quorum));
+        assert!(!consensus.proposal_writers_ready(4, false, first_quorum));
         let before_grace = first_quorum + grace - Duration::from_millis(1);
         assert!(!consensus.proposal_writers_ready(5, false, before_grace));
         assert_eq!(consensus.partial_writers_since, Some(first_quorum));
         assert!(consensus.proposal_writers_ready(6, false, before_grace));
-        assert!(consensus.proposal_writers_ready(5, true, before_grace));
-        assert!(consensus.proposal_writers_ready(5, false, first_quorum + grace));
+        assert!(consensus.proposal_writers_ready(4, true, before_grace));
+        assert!(consensus.proposal_writers_ready(4, false, first_quorum + grace));
         assert_eq!(consensus.deadline, deadline);
 
         consensus.clear_votes();
         let late_quorum = deadline - grace / 2;
-        assert!(consensus.proposal_writers_ready(5, false, late_quorum));
+        assert!(consensus.proposal_writers_ready(4, false, late_quorum));
 
         consensus.clear_votes();
         let next_view = first_quorum + grace + Duration::from_secs(2);
         consensus.deadline = next_view + Duration::from_secs(2);
-        assert!(!consensus.proposal_writers_ready(5, false, next_view));
+        assert!(!consensus.proposal_writers_ready(4, false, next_view));
         assert_eq!(consensus.partial_writers_since, Some(next_view));
         consensus.proposal_grace = Duration::ZERO;
-        assert!(consensus.proposal_writers_ready(5, false, next_view));
+        assert!(consensus.proposal_writers_ready(4, false, next_view));
     }
 
     #[test]
