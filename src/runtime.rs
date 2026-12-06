@@ -497,6 +497,7 @@ struct RuntimeInner {
 
 struct ConfirmedOnlySigner {
     blocked_through: Option<Nonce>,
+    reservation: Option<core::ConfirmedSigningReservation>,
     _exclusive: File,
 }
 
