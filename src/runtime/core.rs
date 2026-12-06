@@ -653,7 +653,7 @@ fn background_signing_maintenance_drains_to_one_ceiling_across_restart() {
     };
     let operation_id = HashType::hash(b"coordinated maintenance");
     let other = HashType::hash(b"other operation");
-    let through = Nonce::new(5);
+    let through = Nonce::new(7);
     let runtime = NodeRuntime::try_new(configure(true)).unwrap();
     assert!(
         runtime
@@ -688,14 +688,33 @@ fn background_signing_maintenance_drains_to_one_ceiling_across_restart() {
             .is_err()
     );
 
-    advance_confirmed_fixture(&runtime, &identity, 2);
+    advance_confirmed_fixture(&runtime, &identity, 1);
     while runtime.flush_verified_epoch_archive().unwrap() {}
     assert!(!runtime.refresh_confirmed_signing_window().unwrap());
     let draining = runtime
         .drain_confirmed_signing_window_through(operation_id, through)
         .unwrap();
-    assert_eq!(draining.reserved_through, Nonce::new(4));
+    assert_eq!(draining.reserved_through, Nonce::new(5));
+
+    advance_confirmed_fixture(&runtime, &identity, 2);
+    assert_eq!(
+        runtime
+            .drain_confirmed_signing_window_through(operation_id, through)
+            .unwrap(),
+        draining
+    );
+    while runtime.flush_verified_epoch_archive().unwrap() {}
     assert!(runtime.refresh_confirmed_signing_window().unwrap());
+    assert_eq!(
+        runtime
+            .confirmed_signing_window_status()
+            .unwrap()
+            .reserved_through,
+        Nonce::new(6)
+    );
+
+    advance_confirmed_fixture(&runtime, &identity, 3);
+    while runtime.flush_verified_epoch_archive().unwrap() {}
     let drained = ConfirmedSigningWindowStatus {
         reserved_through: through,
         ..draining
@@ -714,7 +733,7 @@ fn background_signing_maintenance_drains_to_one_ceiling_across_restart() {
     );
     assert!(
         runtime
-            .drain_confirmed_signing_window_through(operation_id, Nonce::new(6))
+            .drain_confirmed_signing_window_through(operation_id, Nonce::new(8))
             .is_err()
     );
     assert_eq!(&fs::read(&marker).unwrap()[..2], &3u16.to_le_bytes());
@@ -722,13 +741,13 @@ fn background_signing_maintenance_drains_to_one_ceiling_across_restart() {
 
     let reopened = NodeRuntime::try_new(configure(false)).unwrap();
     assert_eq!(reopened.confirmed_signing_window_status().unwrap(), drained);
-    advance_confirmed_fixture(&reopened, &identity, 4);
+    advance_confirmed_fixture(&reopened, &identity, 6);
     while reopened.flush_verified_epoch_archive().unwrap() {}
     let last_reserved = reopened.next_epoch_target().unwrap();
     assert_eq!(last_reserved.nonce, through);
     assert!(!reopened.can_sign_epoch_target(&last_reserved).unwrap());
     assert!(!reopened.refresh_confirmed_signing_window().unwrap());
-    advance_confirmed_fixture(&reopened, &identity, 5);
+    advance_confirmed_fixture(&reopened, &identity, 7);
     while reopened.flush_verified_epoch_archive().unwrap() {}
     let next = reopened.next_epoch_target().unwrap();
     assert!(!reopened.can_sign_epoch_target(&next).unwrap());
@@ -739,7 +758,7 @@ fn background_signing_maintenance_drains_to_one_ceiling_across_restart() {
     assert_eq!(
         resumed,
         ConfirmedSigningWindowStatus {
-            reserved_through: through,
+            reserved_through: Nonce::new(11),
             maintenance: None
         }
     );
@@ -750,7 +769,7 @@ fn background_signing_maintenance_drains_to_one_ceiling_across_restart() {
         resumed
     );
     assert_eq!(&fs::read(&marker).unwrap()[..2], &2u16.to_le_bytes());
-    assert!(reopened.refresh_confirmed_signing_window().unwrap());
+    assert!(!reopened.refresh_confirmed_signing_window().unwrap());
     assert!(reopened.can_sign_epoch_target(&next).unwrap());
 }
 
@@ -1290,14 +1309,17 @@ impl NodeRuntime {
             }
             _ => {}
         }
-        if current.maintenance != requested {
-            reservation.persist_status(
-                &mut writer,
-                ConfirmedSigningWindowStatus {
-                    maintenance: requested,
-                    ..current
-                },
-            )?;
+        let mut next = ConfirmedSigningWindowStatus {
+            maintenance: requested,
+            ..current
+        };
+        if matches!(requested, Some(Draining { .. }))
+            || (current.maintenance.is_some() && requested.is_none())
+        {
+            next.reserved_through = self.confirmed_signing_renewal_cap(reservation, next)?;
+        }
+        if next != current {
+            reservation.persist_status(&mut writer, next)?;
         }
         Ok(writer.current)
     }
@@ -1309,12 +1331,13 @@ impl NodeRuntime {
     ) -> Result<()> {
         let stored = reservation.stored_status()?;
         let current = writer.current;
+        let pending = writer.pending == Some(stored);
         if stored == current {
             writer.pending = None;
             return Ok(());
         }
         if stored.reserved_through < current.reserved_through
-            || (stored.maintenance != current.maintenance && writer.pending != Some(stored))
+            || (stored.maintenance != current.maintenance && !pending)
         {
             return Err(activation_error(
                 "signing reservation marker conflicts with the authorized status",
@@ -1324,10 +1347,11 @@ impl NodeRuntime {
             let base = self.confirmed_signing_renewal_base(self.confirmed_signing_head()?)?;
             let cap = base.value().saturating_add(reservation.window.get());
             if stored.reserved_through.value() > cap
-                || matches!(
-                    current.maintenance,
-                    Some(ConfirmedSigningMaintenance::Frozen { .. })
-                )
+                || (!pending
+                    && matches!(
+                        current.maintenance,
+                        Some(ConfirmedSigningMaintenance::Frozen { .. })
+                    ))
             {
                 return Err(activation_error(
                     "signing reservation marker is outside the renewal range",
@@ -1376,17 +1400,53 @@ impl NodeRuntime {
         Ok(committed.min(archived))
     }
 
-    /// Durably extends a background-storage signer's window when half remains.
+    fn confirmed_signing_renewal_cap(
+        &self,
+        reservation: &ConfirmedSigningReservation,
+        status: ConfirmedSigningWindowStatus,
+    ) -> Result<Nonce> {
+        let reserved = status.reserved_through;
+        let ceiling = match status.maintenance {
+            Some(ConfirmedSigningMaintenance::Frozen { .. }) => return Ok(reserved),
+            Some(ConfirmedSigningMaintenance::Draining { through, .. }) => Some(through),
+            None => None,
+        };
+        if ceiling == Some(reserved) {
+            return Ok(reserved);
+        }
+        let committed = self.confirmed_signing_head()?;
+        let restart_fenced = self
+            .inner
+            .confirmed_only_signer
+            .as_ref()
+            .and_then(|signer| signer.blocked_through)
+            .is_some_and(|blocked| committed < blocked);
+        if restart_fenced
+            || (ceiling.is_none()
+                && reserved.value().saturating_sub(committed.value())
+                    > reservation.window.get() / 2)
+        {
+            return Ok(reserved);
+        }
+        let base = self.confirmed_signing_renewal_base(committed)?;
+        let desired = match ceiling {
+            Some(through) => {
+                Nonce::new(base.value().saturating_add(reservation.window.get())).min(through)
+            }
+            None => extend_signing_nonce(base, reservation.window.get())?,
+        };
+        Ok(desired.max(reserved))
+    }
+
+    /// Renews a background-storage signer's durable reservation as progress permits.
     ///
     /// Call this blocking maintenance operation outside the consensus hot path.
-    /// Renewal is capped at the durable archive head plus the configured window.
+    /// Normal renewal starts when half remains. A draining signer uses
+    /// available archive credit as it arrives, up to its coordinated ceiling.
     /// Returns `false` if renewal is unnecessary or the certificate history
     /// has yet to permit a larger reservation.
     pub fn refresh_confirmed_signing_window(&self) -> Result<bool> {
-        let Some(signer) = &self.inner.confirmed_only_signer else {
-            return Ok(false);
-        };
-        let Some(reservation) = &signer.reservation else {
+        let Some(reservation) = self.confirmed_signing_reservation() else {
             return Ok(false);
         };
         let mut writer = reservation
@@ -1397,38 +1457,17 @@ impl NodeRuntime {
         if writer.pending.is_some() {
             self.reconcile_confirmed_signing_status(reservation, &mut writer)?;
         }
-        let reserved = writer.current.reserved_through;
-        let renewed = reserved > original;
-        let ceiling = match writer.current.maintenance {
-            Some(ConfirmedSigningMaintenance::Frozen { .. }) => return Ok(renewed),
-            Some(ConfirmedSigningMaintenance::Draining { through, .. }) => Some(through),
-            None => None,
-        };
-        if ceiling.is_some_and(|through| through <= reserved) {
-            return Ok(renewed);
-        }
-        let committed = self.confirmed_signing_head()?;
-        if signer
-            .blocked_through
-            .is_some_and(|blocked| committed < blocked)
-            || reserved.value().saturating_sub(committed.value()) > reservation.window.get() / 2
-        {
-            return Ok(renewed);
-        }
-
-        let base = self.confirmed_signing_renewal_base(committed)?;
-        let desired = match ceiling {
-            Some(through) => {
-                Nonce::new(base.value().saturating_add(reservation.window.get())).min(through)
-            }
-            None => extend_signing_nonce(base, reservation.window.get())?,
-        };
-        if desired <= reserved {
-            return Ok(renewed);
+        let before = writer.current;
+        let mut desired = self.confirmed_signing_renewal_cap(reservation, before)?;
+        if desired == before.reserved_through {
+            return Ok(before.reserved_through > original);
         }
         self.reconcile_confirmed_signing_status(reservation, &mut writer)?;
         let current = writer.current;
-        if desired <= current.reserved_through {
+        if current != before {
+            desired = self.confirmed_signing_renewal_cap(reservation, current)?;
+        }
+        if desired == current.reserved_through {
             return Ok(current.reserved_through > original);
         }
         reservation.persist_status(
