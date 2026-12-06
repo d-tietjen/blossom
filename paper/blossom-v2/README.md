@@ -2,7 +2,7 @@
 
 The paper entry point is `main_v2.tex`. It includes `sections/lean_proofs_appendix.tex`, which reads the exact Lean listings from `appendix/lean/`. The source and figures started from the previously checked `blossom-source-r3.tar.gz` bundle, SHA-256 `ff3936addef29b5b058d8436df7cb66fa5db2719fbdd2210620da201335c78a3`. All 61 source files in that bundle matched its manifest before import. The updated `SOURCE.SHA256` covers the current files.
 
-The archive signing reservation listing matches `proofs/ArchiveSigningReservation.lean` at Blossom commit `0238b9f4375c841da9bed57106053ac93aa8a32c`. Its model corresponds to the background verified-epoch archive and confirmed-only signing marker at `c9ddbb2a49bcefcfe0d8c9315f15aedb1139d276`. The three quorum modules retain their earlier Lean 4.28.0-rc1 checks. The cargo-anneal listings retain the scope of the selected Rust threshold body in their existing receipt. A fresh Adam kernel check of the archive reservation listing and a draft LaTeX check of the updated source are pending.
+The archive signing reservation listing matches `proofs/ArchiveSigningReservation.lean` at Blossom commit `0238b9f4375c841da9bed57106053ac93aa8a32c`. Its model corresponds to the background verified-epoch archive and confirmed-only signing marker at `c9ddbb2a49bcefcfe0d8c9315f15aedb1139d276`. Adam checked the three quorum modules and the reservation model with Lean 4.28.0-rc1. The draft LaTeX recorder confirmed that the paper loads all seven exact listings. The cargo-anneal listings retain the scope of the selected Rust threshold body in their existing receipt.
 
 ## Verify the source and Lean modules
 
@@ -36,6 +36,7 @@ compile_pass
 (cd "$output_dir" && BIBINPUTS="$paper_dir:" bibtex main_v2)
 compile_pass
 compile_pass
-grep -E 'INPUT .+\.lean$' "$output_dir/main_v2.fls" | sort -u
+awk '$1 == "INPUT" && $2 ~ /\.lean$/ { sub(/^\.\//, "", $2); print $2 }' \
+    "$output_dir/main_v2.fls" | LC_ALL=C sort -u
 test -z "$(find "$output_dir" -type f -iname '*.pdf' -print -quit)"
 ```
