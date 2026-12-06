@@ -1063,10 +1063,8 @@ impl NodeRuntime {
                 .verifications
                 .verifications
                 .iter()
-                .filter_map(|(sender, verification)| {
-                    (verification.body.blocks_hash == approved_hash)
-                        .then(|| (*sender, verification.header.signature.clone()))
-                })
+                .filter(|(_, verification)| verification.body.blocks_hash == approved_hash)
+                .map(|(sender, verification)| (*sender, verification.header.signature.clone()))
                 .take(quorum.verifications.supermajority as usize)
                 .collect::<Vec<_>>();
             if verif.len() < quorum.verifications.supermajority as usize {

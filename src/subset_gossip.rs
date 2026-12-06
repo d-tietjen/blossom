@@ -1426,38 +1426,38 @@ fn prefill_dispatch_recipients(
     // A folded, non-ideal topology can put more than quorum_size members in a
     // round-zero group. Reserve the bounded fanout for enough full-payload
     // holders in every first live quorum before extending the old route tree.
-    if prefill_requires_full_payload_redundancy(config) {
-        if let Some(first_active_quorums) = topology.get(consensus_start_round) {
-            let route_width = prefill_dispatch_route_width(config);
-            for quorum in first_active_quorums {
-                let existing_holders = quorum
-                    .iter()
-                    .filter(|member| **member == sender || recipients.contains(*member))
-                    .count();
-                let mut candidates = quorum
-                    .iter()
-                    .copied()
-                    .filter(|member| *member != sender && !recipients.contains(member))
-                    .collect::<Vec<_>>();
-                candidates.sort_by_key(|candidate| {
-                    prefill_dispatch_score(
-                        config.seed,
-                        epoch,
-                        sender,
-                        consensus_start_round,
-                        sender,
-                        *candidate,
-                    )
-                });
-                for candidate in candidates
-                    .into_iter()
-                    .take(route_width.saturating_sub(existing_holders))
-                {
-                    if recipients.len() >= max_fanout {
-                        return recipients;
-                    }
-                    recipients.insert(candidate);
+    if prefill_requires_full_payload_redundancy(config)
+        && let Some(first_active_quorums) = topology.get(consensus_start_round)
+    {
+        let route_width = prefill_dispatch_route_width(config);
+        for quorum in first_active_quorums {
+            let existing_holders = quorum
+                .iter()
+                .filter(|member| **member == sender || recipients.contains(*member))
+                .count();
+            let mut candidates = quorum
+                .iter()
+                .copied()
+                .filter(|member| *member != sender && !recipients.contains(member))
+                .collect::<Vec<_>>();
+            candidates.sort_by_key(|candidate| {
+                prefill_dispatch_score(
+                    config.seed,
+                    epoch,
+                    sender,
+                    consensus_start_round,
+                    sender,
+                    *candidate,
+                )
+            });
+            for candidate in candidates
+                .into_iter()
+                .take(route_width.saturating_sub(existing_holders))
+            {
+                if recipients.len() >= max_fanout {
+                    return recipients;
                 }
+                recipients.insert(candidate);
             }
         }
     }

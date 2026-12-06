@@ -51,7 +51,7 @@ impl VerifiedEpochLog {
         for entry in fs::read_dir(&directory).map_err(storage_error)? {
             let entry = entry.map_err(storage_error)?;
             let path = entry.path();
-            if !path.extension().is_some_and(|suffix| suffix == "epoch") {
+            if path.extension().is_none_or(|suffix| suffix != "epoch") {
                 continue;
             }
             if !entry.file_type().map_err(storage_error)?.is_file() {

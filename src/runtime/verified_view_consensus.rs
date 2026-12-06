@@ -910,9 +910,8 @@ fn check_decision_transport(proof: &ViewQuorum, blocks: &Blocks) -> Result<()> {
 fn quorum(vote: &ViewVote, votes: &Votes, needed: usize) -> Option<ViewQuorum> {
     let signatures: BTreeMap<_, _> = votes
         .iter()
-        .filter_map(|(voter, (hash, signature))| {
-            (*hash == vote.candidate).then(|| (*voter, signature.clone()))
-        })
+        .filter(|(_, (hash, _))| *hash == vote.candidate)
+        .map(|(voter, (_, signature))| (*voter, signature.clone()))
         .take(needed)
         .collect();
     (signatures.len() == needed).then(|| ViewQuorum {
