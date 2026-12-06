@@ -479,8 +479,17 @@ impl NodeRuntime {
             if signer.is_none() {
                 return Err(BlossomError::MissingSecretKey);
             }
+            if config.verified_view_proposal_grace > timeout / 2 {
+                return Err(BlossomError::InvalidConfiguration(
+                    "verified view proposal grace must not exceed half the base timeout".into(),
+                ));
+            }
             Some(Mutex::new(
-                verified_view_consensus::VerifiedViewService::new(path, timeout),
+                verified_view_consensus::VerifiedViewService::new(
+                    path,
+                    timeout,
+                    config.verified_view_proposal_grace,
+                ),
             ))
         } else {
             None

@@ -158,6 +158,7 @@ pub struct RuntimeConfig {
     verified_epoch_log_path: Option<PathBuf>,
     verified_view_log: Option<(PathBuf, std::time::Duration)>,
     confirmed_only_signing: Option<(PathBuf, std::time::Duration, bool)>,
+    verified_view_proposal_grace: std::time::Duration,
     verified_view_writer_payload_limit: Option<usize>,
     verified_view_writer_block_byte_limit: Option<usize>,
     membership_lease_watermarks: BTreeMap<MembershipLeaseChallenge, MembershipLeaseWatermark>,
@@ -185,6 +186,7 @@ impl RuntimeConfig {
             verified_epoch_log_path: None,
             verified_view_log: None,
             confirmed_only_signing: None,
+            verified_view_proposal_grace: std::time::Duration::ZERO,
             verified_view_writer_payload_limit: None,
             verified_view_writer_block_byte_limit: None,
             membership_lease_watermarks: BTreeMap::new(),
@@ -294,6 +296,7 @@ impl RuntimeConfig {
             verified_epoch_log_path: None,
             verified_view_log: None,
             confirmed_only_signing: None,
+            verified_view_proposal_grace: std::time::Duration::ZERO,
             verified_view_writer_payload_limit: None,
             verified_view_writer_block_byte_limit: None,
             membership_lease_watermarks,
@@ -361,6 +364,14 @@ impl RuntimeConfig {
         allow_initialize: bool,
     ) -> Self {
         self.confirmed_only_signing = Some((path.into(), timeout, allow_initialize));
+        self
+    }
+
+    /// Gives fresh verified-view proposals time to include all eligible writers.
+    /// The wait starts at the first writer quorum and defaults to zero. The
+    /// maximum is half the base timeout. Prepared recovery is immediate.
+    pub fn with_verified_view_proposal_grace(mut self, grace: std::time::Duration) -> Self {
+        self.verified_view_proposal_grace = grace;
         self
     }
 

@@ -55,14 +55,16 @@ impl NodeRuntime {
 pub(super) struct VerifiedViewService {
     path: Option<PathBuf>,
     timeout: Duration,
+    proposal_grace: Duration,
     consensus: Option<VerifiedViewConsensus>,
 }
 
 impl VerifiedViewService {
-    pub(super) fn new(path: Option<PathBuf>, timeout: Duration) -> Self {
+    pub(super) fn new(path: Option<PathBuf>, timeout: Duration, proposal_grace: Duration) -> Self {
         Self {
             path,
             timeout,
+            proposal_grace,
             consensus: None,
         }
     }
@@ -86,6 +88,7 @@ impl VerifiedViewService {
                 committee,
                 log,
                 self.timeout,
+                self.proposal_grace,
             ));
         }
         self.consensus.as_mut().ok_or(BlossomError::FailedConsensus)
@@ -123,6 +126,8 @@ pub(super) struct VerifiedViewConsensus {
     log: VerifiedViewLog,
     timeout: Duration,
     deadline: Instant,
+    proposal_grace: Duration,
+    partial_writers_since: Option<Instant>,
     proposal: Option<ValidatedViewProposal>,
     reports: BTreeMap<u64, BTreeMap<PubKey, ReportWithBlocks>>,
     prepares: Votes,
@@ -137,6 +142,7 @@ impl VerifiedViewConsensus {
         committee: BTreeSet<PubKey>,
         log: VerifiedViewLog,
         timeout: Duration,
+        proposal_grace: Duration,
     ) -> Self {
         Self {
             target,
@@ -144,6 +150,8 @@ impl VerifiedViewConsensus {
             log,
             timeout,
             deadline: Instant::now() + timeout,
+            proposal_grace,
+            partial_writers_since: None,
             proposal: None,
             reports: BTreeMap::new(),
             prepares: BTreeMap::new(),
@@ -395,12 +403,13 @@ impl VerifiedViewConsensus {
 
     fn clear_votes(&mut self) {
         self.proposal = None;
+        self.partial_writers_since = None;
         self.prepares.clear();
         self.commits.clear();
     }
 
     fn propose(
-        &self,
+        &mut self,
         runtime: &NodeRuntime,
         view: u64,
         signer: &SecretSigner,
@@ -442,7 +451,7 @@ impl VerifiedViewConsensus {
         } else {
             runtime.verified_view_blocks(&self.target)?
         };
-        if blocks.len() < view_quorum_size(self.committee.len()) {
+        if !self.proposal_writers_ready(blocks.len(), required.is_some(), Instant::now()) {
             return Ok(None);
         }
         let candidate = runtime.verified_view_candidate(&self.target, blocks)?;
@@ -460,6 +469,17 @@ impl VerifiedViewConsensus {
             proposal,
             candidate,
         }))
+    }
+
+    fn proposal_writers_ready(&mut self, writers: usize, prepared: bool, now: Instant) -> bool {
+        if writers < view_quorum_size(self.committee.len()) {
+            return false;
+        }
+        if prepared || writers >= self.committee.len() || self.proposal_grace.is_zero() {
+            return true;
+        }
+        let started = *self.partial_writers_since.get_or_insert(now);
+        now.saturating_duration_since(started) >= self.proposal_grace
     }
 
     fn accept_proposal(&mut self, runtime: &NodeRuntime, proposal: ViewProposal) -> Result<()> {
@@ -745,6 +765,42 @@ mod tests {
     use crate::wire::EncodedFrame;
 
     #[test]
+    fn proposal_grace_waits_only_for_a_fresh_partial_writer_quorum() {
+        let keys: Vec<_> = (0..6).map(|_| crate::Keypair::generate()).collect();
+        let committee = keys.iter().map(|key| key.public).collect();
+        let target = EpochTarget {
+            group_id: ConsensusGroupId::default(),
+            last_epoch: HashType::default(),
+            nonce: Nonce::new(1),
+        };
+        let log = VerifiedViewLog::in_memory(&target, &committee, &keys[0].signer()).unwrap();
+        let grace = Duration::from_millis(400);
+        let mut consensus =
+            VerifiedViewConsensus::new(target, committee, log, Duration::from_secs(2), grace);
+        let deadline = consensus.deadline;
+        let now = Instant::now();
+        assert!(!consensus.proposal_writers_ready(4, false, now));
+        assert!(consensus.partial_writers_since.is_none());
+
+        let first_quorum = now + Duration::from_millis(50);
+        assert!(!consensus.proposal_writers_ready(5, false, first_quorum));
+        let before_grace = first_quorum + grace - Duration::from_millis(1);
+        assert!(!consensus.proposal_writers_ready(5, false, before_grace));
+        assert_eq!(consensus.partial_writers_since, Some(first_quorum));
+        assert!(consensus.proposal_writers_ready(6, false, before_grace));
+        assert!(consensus.proposal_writers_ready(5, true, before_grace));
+        assert!(consensus.proposal_writers_ready(5, false, first_quorum + grace));
+        assert_eq!(consensus.deadline, deadline);
+
+        consensus.clear_votes();
+        let next_view = first_quorum + grace + Duration::from_secs(2);
+        assert!(!consensus.proposal_writers_ready(5, false, next_view));
+        assert_eq!(consensus.partial_writers_since, Some(next_view));
+        consensus.proposal_grace = Duration::ZERO;
+        assert!(consensus.proposal_writers_ready(5, false, next_view));
+    }
+
+    #[test]
     fn only_first_durable_view_phase_progress_refreshes_deadline() {
         let directory = tempfile::tempdir().unwrap();
         let writers: Vec<_> = (8000..8004)
@@ -767,8 +823,13 @@ mod tests {
             .unwrap()
         };
         let timeout = Duration::from_secs(5);
-        let mut consensus =
-            VerifiedViewConsensus::new(target.clone(), committee.clone(), open_log(), timeout);
+        let mut consensus = VerifiedViewConsensus::new(
+            target.clone(),
+            committee.clone(),
+            open_log(),
+            timeout,
+            Duration::ZERO,
+        );
         let blocks = writers
             .iter()
             .map(|writer| {
@@ -838,7 +899,8 @@ mod tests {
 
         drop(consensus);
         let log = open_log();
-        let mut recovered = VerifiedViewConsensus::new(target, committee, log, timeout);
+        let mut recovered =
+            VerifiedViewConsensus::new(target, committee, log, timeout, Duration::ZERO);
         recovered.deadline = stalled;
         let recovery_started = Instant::now();
         recovered.sync(&runtime).unwrap();
