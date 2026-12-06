@@ -1,24 +1,49 @@
 //! Runtime construction, shared accessors, status, and telemetry plumbing.
 
 use std::io::{ErrorKind, Read};
+use std::num::NonZeroU64;
 
 use super::*;
 
+const BACKGROUND_SIGNER_GUARD: &str = ".background-signing";
+
+#[derive(PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+struct ConfirmedOnlyIdentity {
+    group: ConsensusGroupId,
+    genesis: HashType,
+    voter: PubKey,
+}
+
+#[derive(Clone, Copy)]
+enum ConfirmedOnlyMarker {
+    Synchronous,
+    Reserved(Nonce),
+}
+
 struct ConfirmedOnlyActivation {
     path: PathBuf,
-    marker: Vec<u8>,
-    initialize: bool,
+    identity: ConfirmedOnlyIdentity,
+    marker: Option<ConfirmedOnlyMarker>,
+    window: Option<NonZeroU64>,
+    epoch_directory: PathBuf,
     exclusive: File,
+}
+
+pub(super) struct ConfirmedSigningReservation {
+    path: PathBuf,
+    identity: ConfirmedOnlyIdentity,
+    window: NonZeroU64,
+    reserved_through: AtomicU64,
+    writer: Mutex<()>,
 }
 
 impl ConfirmedOnlyActivation {
     fn open(
         path: &Path,
         epoch_directory: &Path,
-        group: ConsensusGroupId,
-        genesis: HashType,
-        voter: PubKey,
+        identity: ConfirmedOnlyIdentity,
         allow_initialize: bool,
+        window: Option<NonZeroU64>,
     ) -> Result<Self> {
         let path = std::path::absolute(path).map_err(activation_error)?;
         let parent = path
@@ -40,31 +65,18 @@ impl ConfirmedOnlyActivation {
             .map_err(activation_error)?;
         exclusive.try_lock().map_err(activation_error)?;
 
-        let marker = borsh::to_vec(&(1u16, group, genesis, voter)).map_err(activation_error)?;
-        let initialize = match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.is_file() => {
-                let mut stored = Vec::new();
-                File::open(&path)
-                    .map_err(activation_error)?
-                    .take(marker.len() as u64 + 1)
-                    .read_to_end(&mut stored)
-                    .map_err(activation_error)?;
-                if stored != marker {
-                    return Err(activation_error(
-                        "marker does not match chain, genesis, and signer",
-                    ));
-                }
-                false
-            }
-            Ok(_) => return Err(activation_error("marker is not a regular file")),
-            Err(error) if error.kind() == ErrorKind::NotFound && allow_initialize => true,
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                return Err(activation_error(
-                    "first use requires explicit initialization",
-                ));
-            }
-            Err(error) => return Err(activation_error(error)),
-        };
+        let marker = read_confirmed_only_marker(&path, &identity)?;
+        let initialize = marker.is_none();
+        if initialize && !allow_initialize {
+            return Err(activation_error(
+                "first use requires explicit initialization",
+            ));
+        }
+        if matches!(marker, Some(ConfirmedOnlyMarker::Reserved(_))) && window.is_none() {
+            return Err(activation_error(
+                "a reserved signer requires background verified storage",
+            ));
+        }
         let mut has_epoch = false;
         match fs::read_dir(epoch_directory) {
             Ok(files) => {
@@ -95,20 +107,72 @@ impl ConfirmedOnlyActivation {
         }
         Ok(Self {
             path,
+            identity,
             marker,
-            initialize,
+            window,
+            epoch_directory: std::path::absolute(epoch_directory).map_err(activation_error)?,
             exclusive,
         })
     }
 
     fn finish(self, committed_nonce: Nonce) -> Result<ConfirmedOnlySigner> {
-        let blocked_through = if self.initialize {
-            if committed_nonce != Nonce::new(0) {
-                return Err(activation_error("initialization requires the genesis head"));
+        // The epoch log's exclusive lock is held by the constructing runtime.
+        let new_archive_guard = check_background_signer_guard(
+            &self.epoch_directory,
+            &self.path,
+            &self.identity,
+            matches!(self.marker, Some(ConfirmedOnlyMarker::Reserved(_))),
+            self.window.is_some(),
+        )?;
+        let blocked_through = match self.marker {
+            None => {
+                if committed_nonce != Nonce::new(0) {
+                    return Err(activation_error("initialization requires the genesis head"));
+                }
+                None
             }
-            snapshot::write_runtime_file_atomic(&self.path, |writer| {
-                writer.write_all(&self.marker).map_err(activation_error)
-            })?;
+            Some(ConfirmedOnlyMarker::Synchronous) => {
+                Some(extend_signing_nonce(committed_nonce, 1)?)
+            }
+            Some(ConfirmedOnlyMarker::Reserved(reserved)) => Some(reserved),
+        };
+        let reservation = if let Some(window) = self.window {
+            // A V1 restart may have signed one epoch beyond its archive. Keep
+            // that fence on disk before a catch-up can release this signer.
+            let reserved_through = match blocked_through {
+                Some(blocked) => blocked,
+                None => extend_signing_nonce(committed_nonce, window.get())?,
+            };
+            if let Some((path, guard)) = new_archive_guard {
+                snapshot::write_runtime_file_atomic(&path, |writer| {
+                    writer.write_all(&guard).map_err(activation_error)
+                })?;
+            }
+            if !matches!(self.marker, Some(ConfirmedOnlyMarker::Reserved(_))) {
+                write_confirmed_only_marker(
+                    &self.path,
+                    &self.identity,
+                    ConfirmedOnlyMarker::Reserved(reserved_through),
+                )?;
+            }
+            Some(ConfirmedSigningReservation {
+                path: self.path.clone(),
+                identity: self.identity,
+                window,
+                reserved_through: AtomicU64::new(reserved_through.value()),
+                writer: Mutex::new(()),
+            })
+        } else {
+            if self.marker.is_none() {
+                write_confirmed_only_marker(
+                    &self.path,
+                    &self.identity,
+                    ConfirmedOnlyMarker::Synchronous,
+                )?;
+            }
+            None
+        };
+        if self.marker.is_none() {
             // The marker and any newly created ancestor must survive before
             // this initial process can release its first signature.
             for directory in self.path.ancestors().skip(2) {
@@ -116,15 +180,128 @@ impl ConfirmedOnlyActivation {
                     .and_then(|file| file.sync_all())
                     .map_err(activation_error)?;
             }
-            None
-        } else {
-            Some(committed_nonce.new_next())
-        };
+        }
         Ok(ConfirmedOnlySigner {
             blocked_through,
+            reservation,
             _exclusive: self.exclusive,
         })
     }
+}
+
+fn reject_background_signer_guard(epoch_directory: &Path) -> Result<()> {
+    match fs::symlink_metadata(epoch_directory.join(BACKGROUND_SIGNER_GUARD)) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(activation_error(error)),
+        Ok(_) => Err(activation_error(
+            "the certified archive is bound to a background signing reservation",
+        )),
+    }
+}
+
+fn check_background_signer_guard(
+    epoch_directory: &Path,
+    marker_path: &Path,
+    identity: &ConfirmedOnlyIdentity,
+    marker_reserved: bool,
+    background: bool,
+) -> Result<Option<(PathBuf, Vec<u8>)>> {
+    if !background {
+        reject_background_signer_guard(epoch_directory)?;
+        return Ok(None);
+    }
+    let path = std::path::absolute(epoch_directory)
+        .map_err(activation_error)?
+        .join(BACKGROUND_SIGNER_GUARD);
+    let marker_path_hash = HashType::hash(marker_path.as_os_str().as_encoded_bytes());
+    let expected = borsh::to_vec(&(1u16, identity, marker_path_hash)).map_err(activation_error)?;
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() && marker_reserved => {
+            let mut stored = Vec::new();
+            File::open(&path)
+                .map_err(activation_error)?
+                .take(expected.len() as u64 + 1)
+                .read_to_end(&mut stored)
+                .map_err(activation_error)?;
+            if stored != expected {
+                return Err(activation_error(
+                    "background archive guard does not match the signer marker",
+                ));
+            }
+            Ok(None)
+        }
+        Ok(_) => Err(activation_error(
+            "background archive guard requires its original signing reservation",
+        )),
+        Err(error) if error.kind() == ErrorKind::NotFound && !marker_reserved => {
+            Ok(Some((path, expected)))
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            Err(activation_error("background archive guard is missing"))
+        }
+        Err(error) => Err(activation_error(error)),
+    }
+}
+
+fn read_confirmed_only_marker(
+    path: &Path,
+    identity: &ConfirmedOnlyIdentity,
+) -> Result<Option<ConfirmedOnlyMarker>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Err(activation_error("marker is not a regular file")),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(activation_error(error)),
+    }
+    let mut file = File::open(path).map_err(activation_error)?;
+    let version = u16::deserialize_reader(&mut file).map_err(activation_error)?;
+    let stored = ConfirmedOnlyIdentity::deserialize_reader(&mut file).map_err(activation_error)?;
+    if stored != *identity {
+        return Err(activation_error(
+            "marker does not match chain, genesis, and signer",
+        ));
+    }
+    let marker = match version {
+        1 => ConfirmedOnlyMarker::Synchronous,
+        2 => {
+            let reserved = Nonce::deserialize_reader(&mut file).map_err(activation_error)?;
+            if reserved.value() == 0 {
+                return Err(activation_error("signing reservation is empty"));
+            }
+            ConfirmedOnlyMarker::Reserved(reserved)
+        }
+        _ => return Err(activation_error("unknown marker version")),
+    };
+    if file.read(&mut [0]).map_err(activation_error)? != 0 {
+        return Err(activation_error("unexpected marker contents"));
+    }
+    Ok(Some(marker))
+}
+
+fn write_confirmed_only_marker(
+    path: &Path,
+    identity: &ConfirmedOnlyIdentity,
+    marker: ConfirmedOnlyMarker,
+) -> Result<()> {
+    snapshot::write_runtime_file_atomic(path, |writer| {
+        match marker {
+            ConfirmedOnlyMarker::Synchronous => {
+                BorshSerialize::serialize(&(1u16, identity), writer)
+            }
+            ConfirmedOnlyMarker::Reserved(reserved) => {
+                BorshSerialize::serialize(&(2u16, identity, reserved), writer)
+            }
+        }
+        .map_err(activation_error)
+    })
+}
+
+fn extend_signing_nonce(nonce: Nonce, extension: u64) -> Result<Nonce> {
+    nonce
+        .value()
+        .checked_add(extension)
+        .map(Nonce::new)
+        .ok_or_else(|| activation_error("signing reservation exceeds the epoch nonce range"))
 }
 
 fn activation_error(error: impl std::fmt::Display) -> BlossomError {
@@ -197,6 +374,177 @@ fn confirmed_only_restart_resumes_after_a_durable_certificate() {
     fs::rename(&epochs, directory.path().join("retained-epochs")).unwrap();
     assert!(NodeRuntime::try_new(configure(true)).is_err());
     assert!(!epochs.exists());
+}
+
+#[cfg(test)]
+fn advance_confirmed_fixture(runtime: &NodeRuntime, identity: &NodeIdentity, through: u64) {
+    let anchor = runtime.epochchain().epochchain.pop().unwrap();
+    let signer = identity.signer().unwrap();
+    let mut epochs = Vec::new();
+    for _ in anchor.body.nonce.value()..through {
+        let parent = epochs.last().unwrap_or(&anchor);
+        let mut epoch = crate::state::build_verified_epoch(
+            parent,
+            BTreeMap::new(),
+            ConsensusNodeRemovalPolicy::disabled(),
+        );
+        epoch.set_hash();
+        let rank = parent
+            .body
+            .verifiers
+            .get_index_from_key(&signer.public_key())
+            .unwrap();
+        epoch
+            .signatures
+            .insert(rank, signer.sign(epoch.hash.as_ref()));
+        epochs.push(epoch);
+    }
+    assert!(
+        runtime
+            .catch_up_certified_suffix(CertifiedEpochSuffix {
+                version: CERTIFIED_EPOCH_SUFFIX_VERSION,
+                group_id: anchor.body.group_id,
+                anchor_hash: anchor.hash,
+                anchor_nonce: anchor.body.nonce,
+                epochs,
+            })
+            .unwrap()
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn background_signer_reopens_fenced_with_a_lagging_archive() {
+    let directory = tempfile::tempdir().unwrap();
+    let identity = NodeIdentity::generate("tcp", "127.0.0.1", 8081);
+    let marker = directory.path().join("signer");
+    let epochs = directory.path().join("epochs");
+    let configure = |initialize| {
+        RuntimeConfig::new(identity.clone())
+            .with_verified_epoch_log_path(&epochs)
+            .with_confirmed_only_signing(&marker, std::time::Duration::from_secs(60), initialize)
+            .with_background_verified_storage(NonZeroU64::new(4).unwrap())
+    };
+
+    let runtime = NodeRuntime::try_new(configure(true)).unwrap();
+    let target = runtime.next_epoch_target().unwrap();
+    assert!(runtime.can_sign_epoch_target(&target).unwrap());
+    advance_confirmed_fixture(&runtime, &identity, 3);
+    assert_eq!(runtime.verified_epoch_archive_nonce(), Some(Nonce::new(0)));
+    assert!(!runtime.refresh_confirmed_signing_window().unwrap());
+    drop(runtime);
+
+    let runtime = NodeRuntime::try_new(configure(false)).unwrap();
+    assert!(!runtime.can_sign_epoch_target(&target).unwrap());
+    advance_confirmed_fixture(&runtime, &identity, 3);
+    let before_fence = runtime.next_epoch_target().unwrap();
+    assert_eq!(before_fence.nonce, Nonce::new(4));
+    assert!(!runtime.can_sign_epoch_target(&before_fence).unwrap());
+    while runtime.flush_verified_epoch_archive().unwrap() {}
+    assert_eq!(runtime.verified_epoch_archive_nonce(), Some(Nonce::new(3)));
+    assert!(!runtime.refresh_confirmed_signing_window().unwrap());
+
+    advance_confirmed_fixture(&runtime, &identity, 4);
+    let after_fence = runtime.next_epoch_target().unwrap();
+    assert_eq!(after_fence.nonce, Nonce::new(5));
+    assert!(!runtime.can_sign_epoch_target(&after_fence).unwrap());
+    assert!(runtime.refresh_confirmed_signing_window().unwrap());
+    assert!(runtime.can_sign_epoch_target(&after_fence).unwrap());
+    let mut beyond_archive_window = after_fence.clone();
+    beyond_archive_window.nonce = Nonce::new(8);
+    assert!(!runtime.epoch_signing_permitted(&beyond_archive_window));
+    drop(runtime);
+
+    let reopened = NodeRuntime::try_new(configure(false)).unwrap();
+    advance_confirmed_fixture(&reopened, &identity, 6);
+    assert_eq!(reopened.next_epoch_target().unwrap().nonce, Nonce::new(7));
+    assert!(!reopened.refresh_confirmed_signing_window().unwrap());
+    assert!(
+        !reopened
+            .can_sign_epoch_target(&reopened.next_epoch_target().unwrap())
+            .unwrap()
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn background_signer_migrates_v1_without_releasing_or_downgrading_the_fence() {
+    let directory = tempfile::tempdir().unwrap();
+    let identity = NodeIdentity::generate("tcp", "127.0.0.1", 8082);
+    let marker = directory.path().join("signer");
+    let epochs = directory.path().join("epochs");
+    let configure = |initialize| {
+        RuntimeConfig::new(identity.clone())
+            .with_verified_epoch_log_path(&epochs)
+            .with_confirmed_only_signing(&marker, std::time::Duration::from_secs(60), initialize)
+    };
+    let background =
+        || configure(false).with_background_verified_storage(NonZeroU64::new(4).unwrap());
+
+    let synchronous = NodeRuntime::try_new(configure(true)).unwrap();
+    let target = synchronous.next_epoch_target().unwrap();
+    let original = borsh::to_vec(&(
+        1u16,
+        target.group_id,
+        target.last_epoch,
+        identity.public_key(),
+    ))
+    .unwrap();
+    assert_eq!(fs::read(&marker).unwrap(), original);
+    drop(synchronous);
+
+    let migrating = NodeRuntime::try_new(background()).unwrap();
+    assert!(!migrating.can_sign_epoch_target(&target).unwrap());
+    assert!(!migrating.refresh_confirmed_signing_window().unwrap());
+    drop(migrating);
+    assert!(NodeRuntime::try_new(configure(false)).is_err());
+    assert!(
+        NodeRuntime::try_new(
+            RuntimeConfig::new(identity.clone()).with_verified_epoch_log_path(&epochs)
+        )
+        .is_err()
+    );
+
+    let migrated = NodeRuntime::try_new(background()).unwrap();
+    assert!(!migrated.can_sign_epoch_target(&target).unwrap());
+    advance_confirmed_fixture(&migrated, &identity, 1);
+    let next = migrated.next_epoch_target().unwrap();
+    assert!(!migrated.can_sign_epoch_target(&next).unwrap());
+    assert!(migrated.refresh_confirmed_signing_window().unwrap());
+    assert!(migrated.can_sign_epoch_target(&next).unwrap());
+    drop(migrated);
+    fs::write(&marker, original).unwrap();
+    assert!(NodeRuntime::try_new(background()).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn background_signer_retains_its_ceiling_when_reservation_update_cannot_persist() {
+    let directory = tempfile::tempdir().unwrap();
+    let identity = NodeIdentity::generate("tcp", "127.0.0.1", 8083);
+    let marker = directory.path().join("signer");
+    let epochs = directory.path().join("epochs");
+    let runtime = NodeRuntime::try_new(
+        RuntimeConfig::new(identity.clone())
+            .with_verified_epoch_log_path(&epochs)
+            .with_confirmed_only_signing(&marker, std::time::Duration::from_secs(60), true)
+            .with_background_verified_storage(NonZeroU64::new(4).unwrap()),
+    )
+    .unwrap();
+    advance_confirmed_fixture(&runtime, &identity, 2);
+    while runtime.flush_verified_epoch_archive().unwrap() {}
+    let mut unreserved = runtime.next_epoch_target().unwrap();
+    unreserved.nonce = Nonce::new(5);
+
+    let backup = directory.path().join("retained-marker");
+    fs::rename(&marker, &backup).unwrap();
+    fs::create_dir(&marker).unwrap();
+    assert!(runtime.refresh_confirmed_signing_window().is_err());
+    assert!(!runtime.epoch_signing_permitted(&unreserved));
+    fs::remove_dir(&marker).unwrap();
+    fs::rename(&backup, &marker).unwrap();
+    assert!(runtime.refresh_confirmed_signing_window().unwrap());
+    assert!(runtime.epoch_signing_permitted(&unreserved));
 }
 
 impl NodeRuntime {
@@ -286,12 +634,18 @@ impl NodeRuntime {
             Some(ConfirmedOnlyActivation::open(
                 path,
                 epoch_path,
-                group_id,
-                genesis.hash,
-                config.self_node.public_key(),
+                ConfirmedOnlyIdentity {
+                    group: group_id,
+                    genesis: genesis.hash,
+                    voter: config.self_node.public_key(),
+                },
                 *allow_initialize,
+                config.background_verified_storage,
             )?)
         } else {
+            if let Some(epoch_path) = &config.verified_epoch_log_path {
+                reject_background_signer_guard(epoch_path)?;
+            }
             None
         };
         let verified_epoch_log = if let Some(path) = config.verified_epoch_log_path.take() {
@@ -301,11 +655,14 @@ impl NodeRuntime {
                 ));
             }
             let (log, recovered) = verified_epochs::VerifiedEpochLog::open(
-                path,
+                path.clone(),
                 &genesis,
                 config.epochchain.take(),
                 config.consensus_node_removal_policy,
             )?;
+            if activation.is_none() {
+                reject_background_signer_guard(&path)?;
+            }
             config.epochchain = Some(recovered);
             Some(Mutex::new(log))
         } else {
@@ -564,21 +921,102 @@ impl NodeRuntime {
         Ok(self.epoch_signing_permitted(target) && self.next_epoch_target()? == *target)
     }
 
+    /// Durably extends a background-storage signer's window when half remains.
+    ///
+    /// Call this blocking maintenance operation outside the consensus hot path.
+    /// Renewal is capped at the durable archive head plus the configured window.
+    /// Returns `false` if renewal is unnecessary or the certificate history
+    /// has yet to permit a larger reservation.
+    pub fn refresh_confirmed_signing_window(&self) -> Result<bool> {
+        let Some(signer) = &self.inner.confirmed_only_signer else {
+            return Ok(false);
+        };
+        let Some(reservation) = &signer.reservation else {
+            return Ok(false);
+        };
+        let _writer = reservation
+            .writer
+            .lock()
+            .map_err(|_| activation_error("signing reservation lock poisoned"))?;
+        let committed = self
+            .inner
+            .state
+            .read()
+            .expect("state lock poisoned")
+            .epochchain
+            .epochchain
+            .last()
+            .ok_or(BlossomError::EmptyEpochChain)?
+            .body
+            .nonce;
+        let reserved = Nonce::new(reservation.reserved_through.load(Ordering::Acquire));
+        if signer
+            .blocked_through
+            .is_some_and(|blocked| committed < blocked)
+            || reserved.value().saturating_sub(committed.value()) > reservation.window.get() / 2
+        {
+            return Ok(false);
+        }
+
+        let archived = self.verified_epoch_archive_nonce().ok_or_else(|| {
+            activation_error("signing reservation requires a durable archive watermark")
+        })?;
+        let desired = extend_signing_nonce(committed.min(archived), reservation.window.get())?;
+        if desired <= reserved {
+            return Ok(false);
+        }
+        let Some(ConfirmedOnlyMarker::Reserved(stored)) =
+            read_confirmed_only_marker(&reservation.path, &reservation.identity)?
+        else {
+            return Err(activation_error("signing reservation marker is missing"));
+        };
+        if stored < reserved || stored > desired {
+            return Err(activation_error(
+                "signing reservation marker is outside the renewal range",
+            ));
+        }
+        // A prior write can fail after renaming its new reservation. Persist
+        // at least that value before advertising any newly authorized nonce.
+        write_confirmed_only_marker(
+            &reservation.path,
+            &reservation.identity,
+            ConfirmedOnlyMarker::Reserved(desired),
+        )?;
+        reservation
+            .reserved_through
+            .store(desired.value(), Ordering::Release);
+        Ok(true)
+    }
+
     pub(super) fn epoch_signing_permitted(&self, target: &EpochTarget) -> bool {
         self.inner
             .confirmed_only_signer
             .as_ref()
-            .and_then(|signer| signer.blocked_through)
-            .is_none_or(|blocked| target.nonce > blocked)
+            .is_none_or(|signer| {
+                signer
+                    .blocked_through
+                    .is_none_or(|blocked| target.nonce > blocked)
+                    && signer.reservation.as_ref().is_none_or(|reservation| {
+                        target.nonce.value() <= reservation.reserved_through.load(Ordering::Acquire)
+                    })
+            })
     }
 
     pub(super) fn ensure_epoch_signing_permitted(&self, target: &EpochTarget) -> Result<()> {
         if self.epoch_signing_permitted(target) {
             return Ok(());
         }
-        Err(BlossomError::InvalidConfiguration(
-            "confirmed-only signer is waiting for a newer durable certificate".into(),
-        ))
+        let message = if self
+            .inner
+            .confirmed_only_signer
+            .as_ref()
+            .is_some_and(|signer| signer.reservation.is_some())
+        {
+            "confirmed-only signing requires a certified head at the restart fence and a durable reservation for the target"
+        } else {
+            "confirmed-only signer is waiting for a newer durable certificate"
+        };
+        Err(BlossomError::InvalidConfiguration(message.into()))
     }
 
     /// Returns the local node's public identity.
