@@ -3,13 +3,13 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use fast_telemetry::Counter;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 
 use crate::address_book::{Service, ServiceKind};
 #[cfg(feature = "availability-gossip")]
@@ -35,6 +35,8 @@ pub type ApplicationHandlerFuture =
     Pin<Box<dyn Future<Output = Result<ApplicationResponse>> + Send>>;
 pub type MultiGroupApplicationHandler =
     Arc<dyn Fn(ConsensusGroupId, ApplicationRequest) -> ApplicationHandlerFuture + Send + Sync>;
+
+static CERTIFIED_SUFFIX_READS: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
 #[derive(Clone)]
 pub struct TcpNode {
@@ -1442,9 +1444,22 @@ async fn handle_runtime_request(
             anchor_hash,
             anchor_nonce,
             max_epochs,
-        } => Ok(WireResponse::CertifiedEpochSuffix(
-            runtime.certified_epoch_suffix(anchor_hash, anchor_nonce, max_epochs as usize)?,
-        )),
+        } => {
+            let capacity = CERTIFIED_SUFFIX_READS
+                .get_or_init(|| Arc::new(Semaphore::new(4)))
+                .clone();
+            let permit = capacity.acquire_owned().await.map_err(|error| {
+                BlossomError::Io(format!("certified epoch suffix capacity closed: {error}"))
+            })?;
+            let runtime = runtime.clone();
+            let suffix = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                runtime.certified_epoch_suffix(anchor_hash, anchor_nonce, max_epochs as usize)
+            })
+            .await
+            .map_err(|error| BlossomError::Io(format!("certified epoch suffix task: {error}")))??;
+            Ok(WireResponse::CertifiedEpochSuffix(suffix))
+        }
         WireRequest::AddressBook => Ok(WireResponse::AddressBook(runtime.address_book())),
         WireRequest::RegisterService(registration) => {
             let (service, admission, signed_record) = registration.into_parts();
