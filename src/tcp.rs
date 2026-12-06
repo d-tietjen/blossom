@@ -59,7 +59,7 @@ pub struct ConsensusDriverConfig {
     /// share. Trusted consensus may still opt out.
     pub drive_prefill: bool,
     pub drive_dispatch: bool,
-    /// Do not initiate an epoch until this node has a locally submitted block.
+    /// Do not initiate an epoch without local work or peer protocol work for that target.
     ///
     /// This is useful for request-driven deployments and benchmarks that must
     /// not create empty epochs while idle. The compatibility default remains
@@ -215,36 +215,28 @@ impl TcpNode {
             } else {
                 interval.tick().await;
             }
-            let drive_target = if config.require_local_pending_block {
+            let result = if config.require_local_pending_block {
                 let status = self.runtime.status()?;
                 let observed_target = EpochTarget {
                     group_id: status.group_id,
                     last_epoch: status.last_epoch,
                     nonce: status.next_nonce,
                 };
-                if active_target
-                    .as_ref()
-                    .is_some_and(|target| target != &observed_target)
-                {
-                    active_target = None;
+                if active_target.as_ref() != Some(&observed_target) {
+                    let has_work = status.pending_blocks != 0
+                        || self
+                            .runtime
+                            .has_peer_consensus_work_for_target(&observed_target)?;
+                    active_target = has_work.then_some(observed_target);
                 }
-                if active_target.is_none() {
-                    if status.pending_blocks == 0 {
-                        continue;
-                    }
-                    active_target = Some(observed_target);
+                match &active_target {
+                    Some(target) => self.drive_consensus_once_for_target(&config, target).await,
+                    None => self.drive_epoch_dissemination_once().await,
                 }
-                let Some(target) = active_target.clone() else {
-                    continue;
-                };
-                target
             } else {
-                self.runtime.next_epoch_target()?
+                self.drive_consensus_once(&config).await
             };
-            if let Err(error) = self
-                .drive_consensus_once_for_target(&config, &drive_target)
-                .await
-            {
+            if let Err(error) = result {
                 if config.continue_after_error {
                     self.runtime.emit_telemetry_failure(
                         "service",

@@ -29,6 +29,7 @@ fn authenticated_newer_epoch_started_is_recorded_as_a_catch_up_hint() {
         Some(&announced)
     );
     assert_eq!(runtime.next_epoch_target().unwrap(), target);
+    assert!(!runtime.has_peer_consensus_work_for_target(&target).unwrap());
 }
 
 #[test]
@@ -395,6 +396,16 @@ fn receive_dispatch_updates_pending_state_and_message_matrix() {
         .receive_message(Msg::Dispatch(dispatch.clone()))
         .unwrap();
     assert_eq!(receipt.kind, "dispatch");
+    assert!(runtime.has_peer_consensus_work_for_target(&target).unwrap());
+    let successor = EpochTarget {
+        nonce: target.nonce.new_next(),
+        ..target.clone()
+    };
+    assert!(
+        !runtime
+            .has_peer_consensus_work_for_target(&successor)
+            .unwrap()
+    );
 
     let state = runtime.inner.state.read().expect("state lock poisoned");
     let quorum = state

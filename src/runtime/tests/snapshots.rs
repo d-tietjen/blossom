@@ -421,8 +421,24 @@ fn catch_up_from_epoch_started_accepts_extending_chain_and_rejects_corruption() 
             .is_err()
     );
 
+    let stale = signed_block_for_target(&keypairs[1], &target, b"queued before catch-up");
+    assert!(!suffix.epochs[0].body.blocks.contains_key(&stale.hash));
+    follower.submit_block(stale).unwrap();
+
     assert!(follower.catch_up_certified_suffix(suffix).unwrap());
     assert_eq!(follower.epochchain().epochchain.len(), 2);
+    let next = follower.next_epoch_target().unwrap();
+    assert_eq!(next.nonce, target.nonce.new_next());
+    let pending = crate::block::Transaction::new("open request after catch-up");
+    let pending_hash = follower.submit_transaction(pending).unwrap();
+    let dispatch = follower.try_produce_dispatch(0).unwrap().unwrap();
+    assert_eq!(dispatch.body.blocks.len(), 1);
+    let block = dispatch.body.blocks.values().next().unwrap();
+    assert_eq!(block.body.nonce, next.nonce);
+    assert_eq!(block.body.last_epoch, next.last_epoch);
+    assert_eq!(block.body.txs.len(), 1);
+    assert_eq!(block.body.txs[0].hash, pending_hash);
+    assert_eq!(follower.status().unwrap().pending_blocks, 0);
 }
 
 #[test]
