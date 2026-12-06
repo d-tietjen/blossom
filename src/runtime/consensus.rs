@@ -176,6 +176,40 @@ impl NodeRuntime {
             .round)
     }
 
+    /// Inspect the same certified target the driver used to check local work.
+    /// Epoch announcements trigger catch-up independently of signing authority.
+    pub(crate) fn has_peer_consensus_work_for_target(&self, target: &EpochTarget) -> Result<bool> {
+        self.ensure_consensus_mode("inspect peer consensus work")?;
+        let state = self.inner.state.read().expect("state lock poisoned");
+        let head = state
+            .epochchain
+            .epochchain
+            .last()
+            .ok_or(BlossomError::EmptyEpochChain)?;
+        if target.group_id != self.inner.group_id
+            || target.last_epoch != head.hash
+            || target.nonce != head.body.nonce.new_next()
+        {
+            return Ok(false);
+        }
+        let round_has_work = state
+            .get_consensus(&target.last_epoch, target.nonce)
+            .and_then(|consensus| consensus.quorum.get(&consensus.round))
+            .is_some_and(|quorum| {
+                !quorum.received_dispatches.is_empty()
+                    || !quorum.pending_dispatches.is_empty()
+                    || !quorum.trusted_confirmations.confirmations.is_empty()
+                    || !quorum.verifications.verifications.is_empty()
+                    || !quorum.proposals.proposals.is_empty()
+                    || !quorum.commit_senders.is_empty()
+            });
+        let self_key = state.self_node.public_key();
+        Ok(round_has_work
+            || state
+                .prefill_dispatches(&target.last_epoch, target.nonce)
+                .is_some_and(|records| records.keys().any(|sender| *sender != self_key)))
+    }
+
     /// Reports whether this node already seeded its prefill dispatch.
     pub fn has_local_prefill_dispatch(&self) -> Result<bool> {
         self.ensure_consensus_mode("check local prefill dispatch")?;
@@ -1522,6 +1556,38 @@ impl NodeRuntime {
                     .local_blocks
                     .write()
                     .expect("block lock poisoned");
+                // Catch-up can leave stale queued blocks in front of open work.
+                local_blocks.discard_stale_heads(target.nonce);
+                // Prefill/round zero seals this epoch's own block exactly
+                // once. Requests arriving during later rounds stay queued
+                // for the next epoch rather than being discarded when the
+                // original own block is already present in the aggregate.
+                if round == 0
+                    && local_blocks.is_empty()
+                    && !local_blocks.build_block.body.txs.is_empty()
+                {
+                    local_blocks.close_block_with(target.last_epoch, target.nonce, |block| {
+                        if self.inner.trust_mode.is_trusted() {
+                            block.seal_unsigned(self_node.public_key());
+                        } else {
+                            block.sign_with(
+                                self.inner
+                                    .signer
+                                    .as_ref()
+                                    .ok_or(BlossomError::MissingSecretKey)?,
+                            );
+                        }
+                        Ok(())
+                    })?;
+                }
+                // Persist before removing a queued candidate. A transient
+                // storage error must leave the exact sealed block available
+                // for the request-driven retry, not replace it with emptiness.
+                if let Some(block) = local_blocks.block_deque.front()
+                    && block.body.nonce == target.nonce
+                {
+                    self.persist_block_if_configured(block)?;
+                }
                 let maybe_block = local_blocks.dequeue_block(
                     block_service.as_ref().map(|service| service.public_key),
                     target.last_epoch,
@@ -1561,6 +1627,7 @@ impl NodeRuntime {
                 _ => {}
             }
 
+            let was_queued = maybe_block.is_some();
             let block = match maybe_block {
                 Some(block) => block,
                 None => self.empty_block(
@@ -1573,7 +1640,9 @@ impl NodeRuntime {
             };
             #[cfg(feature = "availability-gossip")]
             self.store_filtered_payloads_from_block(&block)?;
-            self.persist_block_if_configured(&block)?;
+            if !was_queued {
+                self.persist_block_if_configured(&block)?;
+            }
 
             let mut blocks = if round > 0 {
                 let mut state = self.inner.state.write().expect("state lock poisoned");

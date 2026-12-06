@@ -421,8 +421,24 @@ fn catch_up_from_epoch_started_accepts_extending_chain_and_rejects_corruption() 
             .is_err()
     );
 
+    let stale = signed_block_for_target(&keypairs[1], &target, b"queued before catch-up");
+    assert!(!suffix.epochs[0].body.blocks.contains_key(&stale.hash));
+    follower.submit_block(stale).unwrap();
+
     assert!(follower.catch_up_certified_suffix(suffix).unwrap());
     assert_eq!(follower.epochchain().epochchain.len(), 2);
+    let next = follower.next_epoch_target().unwrap();
+    assert_eq!(next.nonce, target.nonce.new_next());
+    let pending = crate::block::Transaction::new("open request after catch-up");
+    let pending_hash = follower.submit_transaction(pending).unwrap();
+    let dispatch = follower.try_produce_dispatch(0).unwrap().unwrap();
+    assert_eq!(dispatch.body.blocks.len(), 1);
+    let block = dispatch.body.blocks.values().next().unwrap();
+    assert_eq!(block.body.nonce, next.nonce);
+    assert_eq!(block.body.last_epoch, next.last_epoch);
+    assert_eq!(block.body.txs.len(), 1);
+    assert_eq!(block.body.txs[0].hash, pending_hash);
+    assert_eq!(follower.status().unwrap().pending_blocks, 0);
 }
 
 #[test]
@@ -901,4 +917,191 @@ fn reconnect_admission_rejects_duplicates_stale_and_sybil_votes() {
         .unwrap();
     assert!(!stale_decision.accepted);
     assert_eq!(stale_decision.reason, "stale admission target");
+}
+
+/// A registered Overlay member in a synthetic trusted genesis, with an
+/// independent validator. No production membership admission is bypassed.
+fn overlay_snapshot_runtime(capability: crate::MemberCapability) -> (NodeRuntime, NodeIdentity) {
+    let group = ConsensusGroupId::root();
+    let validator = NodeIdentity::generate("tcp", "127.0.0.1", 8080);
+    let local = NodeIdentity::generate("tcp", "127.0.0.1", 8081);
+    let mut genesis = genesis_epoch_for_group(group, [validator]);
+    let operation = crate::CommittedMemberOperation {
+        group_id: group,
+        parent_epoch_hash: genesis.hash,
+        operation: crate::MemberOperation::Add(
+            crate::MemberRecord::new(local.public_only(), [capability], 1).expect("fixture member"),
+        ),
+    };
+    let mut block = Block::default();
+    block
+        .body
+        .txs
+        .push(operation.to_transaction().expect("fixture operation"));
+    genesis.body.members = crate::apply_committed_member_operations(
+        &genesis.body.members,
+        &BTreeMap::from([(HashType::hash(b"fixture-member"), block)]),
+        group,
+        genesis.hash,
+    );
+    genesis.set_hash();
+    let mut config = RuntimeConfig::for_group(local.clone(), group);
+    config.genesis = Some(genesis);
+    config.mode = RuntimeMode::Overlay;
+    (
+        NodeRuntime::try_new(config).expect("fixture Overlay runtime"),
+        local,
+    )
+}
+
+#[test]
+fn overlay_member_snapshot_recovers_client_and_relay_without_inheriting_a_lease() {
+    for capability in [
+        crate::MemberCapability::Client,
+        crate::MemberCapability::Relay,
+    ] {
+        let (runtime, local) = overlay_snapshot_runtime(capability);
+        let path = std::env::temp_dir().join(format!(
+            "blossom-overlay-{}-{}.json",
+            std::process::id(),
+            local.public_key()
+        ));
+        runtime
+            .write_snapshot(&path)
+            .expect("write Overlay snapshot");
+        let snapshot = RuntimeSnapshotV1::read_json(&path).expect("read Overlay snapshot");
+        std::fs::remove_file(&path).expect("remove owned fixture snapshot");
+        assert_eq!(snapshot.mode, RuntimeMode::Overlay);
+        assert_eq!(snapshot.self_public_key, local.public_key());
+        assert!(
+            !snapshot
+                .epochchain
+                .epochchain
+                .last()
+                .expect("tip")
+                .body
+                .verifiers
+                .contains_key(&local.public_key())
+        );
+        let recovered = NodeRuntime::try_new(
+            RuntimeConfig::from_snapshot(snapshot.clone(), local.clone())
+                .expect("restore identity"),
+        )
+        .expect("recover Overlay runtime");
+        assert!(!recovered.watch_verified_membership().borrow().is_fresh());
+        let mut changed_mode = snapshot.clone();
+        changed_mode.mode = RuntimeMode::Consensus;
+        assert!(
+            changed_mode.validate().is_err(),
+            "Client/Relay membership cannot substitute for a validator"
+        );
+        assert!(
+            snapshot
+                .validate_for_node(&NodeIdentity::generate("tcp", "127.0.0.1", 8082))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn overlay_member_snapshot_rejects_mismatched_member_identity() {
+    for capability in [
+        crate::MemberCapability::Client,
+        crate::MemberCapability::Relay,
+    ] {
+        let (runtime, local) = overlay_snapshot_runtime(capability);
+        let mut snapshot = runtime.snapshot().expect("fixture snapshot");
+        snapshot.validate_for_node(&local).expect("valid member");
+
+        let genesis = snapshot
+            .epochchain
+            .epochchain
+            .first_mut()
+            .expect("fixture genesis");
+        let other = NodeIdentity::generate("tcp", "127.0.0.1", 8082).public_only();
+        let mut members = serde_json::to_value(&genesis.body.members).expect("encode members");
+        members["records"][local.public_key().to_string().as_str()]["identity"] =
+            serde_json::to_value(&other).expect("encode member identity");
+        genesis.body.members = serde_json::from_value(members).expect("decode members");
+        genesis.set_hash();
+        crate::state::validate_genesis_anchor(genesis, snapshot.group_id)
+            .expect("genesis remains valid");
+        let record = genesis
+            .body
+            .members
+            .get(&local.public_key())
+            .expect("entry under runtime key");
+        assert_eq!(record.public_key(), other.public_key());
+        assert!(record.is_active_with(capability));
+        assert_eq!(
+            snapshot.validate_for_node(&local),
+            Err(BlossomError::WireProtocol(
+                "snapshot self public key does not own the configured runtime mode".into()
+            ))
+        );
+    }
+}
+
+#[test]
+fn overlay_member_snapshot_refuses_absent_suspended_revoked_and_invalid_history() {
+    for capability in [
+        crate::MemberCapability::Client,
+        crate::MemberCapability::Relay,
+    ] {
+        let (runtime, local) = overlay_snapshot_runtime(capability);
+        let original = runtime.snapshot().expect("valid Overlay snapshot");
+        for revoke in [true, false] {
+            let mut snapshot = original.clone();
+            let epoch = snapshot
+                .epochchain
+                .epochchain
+                .last_mut()
+                .expect("fixture tip");
+            let operation = crate::CommittedMemberOperation {
+                group_id: snapshot.group_id,
+                parent_epoch_hash: epoch.hash,
+                operation: if revoke {
+                    crate::MemberOperation::Revoke {
+                        public_key: local.public_key(),
+                        generation: 2,
+                    }
+                } else {
+                    crate::MemberOperation::Suspend {
+                        public_key: local.public_key(),
+                        generation: 2,
+                    }
+                },
+            };
+            let mut block = Block::default();
+            block
+                .body
+                .txs
+                .push(operation.to_transaction().expect("fixture status change"));
+            epoch.body.members = crate::apply_committed_member_operations(
+                &epoch.body.members,
+                &BTreeMap::from([(HashType::hash(b"fixture-status"), block)]),
+                snapshot.group_id,
+                epoch.hash,
+            );
+            epoch.set_hash();
+            assert!(
+                snapshot.validate().is_err(),
+                "inactive Overlay member cannot own a recovered runtime"
+            );
+        }
+        let mut absent = original.clone();
+        absent.self_public_key = Keypair::generate().public;
+        assert!(absent.validate().is_err());
+        let mut tampered = original;
+        tampered
+            .epochchain
+            .epochchain
+            .last_mut()
+            .expect("fixture tip")
+            .hash = HashType::hash(b"invalid snapshot hash");
+        assert!(
+            tampered.validate().is_err(),
+            "Overlay recovery retains the existing hash and chain checks"
+        );
+    }
 }
