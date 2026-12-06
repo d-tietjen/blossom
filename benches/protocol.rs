@@ -565,6 +565,17 @@ fn bench_fair_block_ordering(c: &mut Criterion) {
             );
         }
 
+        let writers = 6;
+        let txs_per_writer = 768;
+        let payload_bytes = 4 * 1024 * 1024 / txs_per_writer;
+        let blocks = fair_order_blocks(writers, txs_per_writer, payload_bytes);
+        group.throughput(Throughput::Bytes(
+            (writers * txs_per_writer * payload_bytes) as u64,
+        ));
+        group.bench_function("fair_order_seed_six_writers_4_mib", |b| {
+            b.iter(|| black_box(blossom::fair_block_order_seed(black_box(&blocks))));
+        });
+
         group.finish();
     }
 }
