@@ -279,7 +279,9 @@ impl LocalState {
             let quorum = current_consensus.quorum.get(&current_round).unwrap();
             for (validator, signature) in &quorum.epoch_signatures {
                 if let Some(index) = last_epoch.body.verifiers.get_index_from_key(validator) {
-                    new_epoch.signatures.insert(index, signature.clone());
+                    new_epoch
+                        .signatures
+                        .insert(index, signature.owned_signature());
                 }
             }
             if new_epoch.verify_certificate(&last_epoch).is_err() {
@@ -953,8 +955,14 @@ pub enum PendingDispatch {
 impl PendingDispatch {
     fn sender_and_signature(&self) -> (PubKey, Signature) {
         match self {
-            Self::Decoded(dispatch) => (dispatch.header.sender, dispatch.header.signature.clone()),
-            Self::Hot(dispatch) => (dispatch.header.sender, dispatch.header.signature.clone()),
+            Self::Decoded(dispatch) => (
+                dispatch.header.sender,
+                dispatch.header.signature.owned_signature(),
+            ),
+            Self::Hot(dispatch) => (
+                dispatch.header.sender,
+                dispatch.header.signature.owned_signature(),
+            ),
         }
     }
 
@@ -1155,8 +1163,10 @@ impl TempQuorum {
                         &decoded_dispatch
                     }
                     Err(_) => {
-                        processed_dispatches
-                            .insert((raw.header.sender, raw.header.signature.clone()), ());
+                        processed_dispatches.insert(
+                            (raw.header.sender, raw.header.signature.owned_signature()),
+                            (),
+                        );
                         continue;
                     }
                 },
@@ -1204,7 +1214,10 @@ impl TempQuorum {
                 }
             }
             processed_dispatches.insert(
-                (dispatch.header.sender, dispatch.header.signature.clone()),
+                (
+                    dispatch.header.sender,
+                    dispatch.header.signature.owned_signature(),
+                ),
                 (),
             );
         }

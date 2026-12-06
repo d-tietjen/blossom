@@ -93,7 +93,7 @@ impl ViewQuorum {
         let (keys, signatures): (Vec<_>, Vec<_>) = self
             .signatures
             .iter()
-            .map(|(key, signature)| (*key, signature.clone()))
+            .map(|(key, signature)| (*key, signature.owned_signature()))
             .unzip();
         verify_batch(&messages, &signatures, &keys)
     }
