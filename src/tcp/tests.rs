@@ -113,6 +113,103 @@ async fn target_scoped_consensus_tick_leaves_the_next_dispatch_available() {
 }
 
 #[tokio::test]
+async fn verified_decision_delivery_retries_full_frames_after_a_missing_decision() {
+    fn verified_node(identity: NodeIdentity, directory: &std::path::Path) -> TcpNode {
+        let config = RuntimeConfig::new(identity)
+            .with_verified_epoch_log_path(directory.join("epochs"))
+            .with_verified_vote_log_path(directory.join("votes.borsh"))
+            .with_verified_view_log(directory.join("views.borsh"), Duration::from_secs(60));
+        TcpNode::new(NodeRuntime::try_new(config).unwrap())
+    }
+
+    let identity = NodeIdentity::generate("tcp", "127.0.0.1", 8080);
+    let sender_dir = tempfile::tempdir().unwrap();
+    let sender = verified_node(identity.clone(), sender_dir.path());
+    let target = sender.runtime.next_epoch_target().unwrap();
+    let mut block = Block::empty_with_nonce(target.nonce);
+    block.body.last_epoch = target.last_epoch;
+    block.body.txs.push(Transaction::new(b"verified decision"));
+    sender.runtime.submit_local_block(block).unwrap();
+    assert!(sender.runtime.try_produce_dispatch(0).unwrap().is_some());
+    let messages = sender.runtime.tick_verified_views().unwrap();
+    let [WireRequest::VerifiedViews(messages)] = messages.as_slice() else {
+        panic!("expected one decision request");
+    };
+    let [
+        decision @ ViewEnvelope::Decision { .. },
+        portable @ ViewEnvelope::Portable { .. },
+    ] = messages.as_slice()
+    else {
+        panic!("expected a decision followed by its portable share");
+    };
+    let combined = WireRequest::VerifiedViews(messages.clone());
+    let decision = WireRequest::VerifiedViews(vec![decision.clone()]);
+    let portable = WireRequest::VerifiedViews(vec![portable.clone()]);
+    let full_retry = vec![decision.clone(), portable.clone()];
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service = Service::new(
+        ServiceKind::Consensus,
+        identity.public_key(),
+        "tcp",
+        "127.0.0.1",
+        listener.local_addr().unwrap().port(),
+    );
+    let original = combined.clone();
+    let receiver = tokio::spawn(async move {
+        let durable_dir = tempfile::tempdir().unwrap();
+        let fresh_dir = tempfile::tempdir().unwrap();
+        let mut receiver = verified_node(identity.clone(), durable_dir.path());
+        let (mut stream, _) = listener.accept().await.unwrap();
+        for (step, expected) in [
+            &combined, &portable, &portable, &decision, &portable, &portable,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if step == 1 {
+                drop(receiver);
+                receiver = verified_node(identity.clone(), durable_dir.path());
+            }
+            if step == 2 {
+                receiver = verified_node(identity.clone(), fresh_dir.path());
+            }
+            let Some(WireRequestFrame::Request(received)) =
+                read_wire_request_frame_optional(&mut stream).await.unwrap()
+            else {
+                panic!("expected a verified view request");
+            };
+            assert_eq!(
+                borsh::to_vec(&received).unwrap(),
+                borsh::to_vec(expected).unwrap()
+            );
+            let result = receiver.handle_request(received).await;
+            let response = if step == 2 {
+                let error = result.unwrap_err();
+                assert!(error.to_string().contains("requires a durable decision"));
+                WireResponse::Error(error.to_string())
+            } else {
+                let response = result.unwrap();
+                assert!(matches!(response, WireResponse::Ok));
+                response
+            };
+            write_wire_response(&mut stream, &response).await.unwrap();
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for requests in std::iter::once(vec![original]).chain(std::iter::repeat_n(full_retry, 4)) {
+            sender
+                .broadcast_verified_views(vec![service.clone()], requests)
+                .await
+                .unwrap();
+        }
+        receiver.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn handle_request_returns_health_and_errors() {
     let (node, keypair) = tcp_node();
 

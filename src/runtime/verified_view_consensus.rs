@@ -204,14 +204,21 @@ impl VerifiedViewConsensus {
                 self.record_decision(runtime, proof, blocks)?;
             }
             ViewEnvelope::Portable { commit, .. } => {
-                if let Some(decision) = &self.decided
-                    && commit.body.epoch_hash == Some(decision.proof().vote.candidate)
-                    && let Some(signature) = commit.body.epoch_signature
-                {
-                    self.portable
-                        .entry(commit.header.sender)
-                        .or_insert(signature);
+                let Some(decision) = &self.decided else {
+                    return Err(BlossomError::WireProtocol(
+                        "verified view portable share requires a durable decision".into(),
+                    ));
+                };
+                if commit.body.epoch_hash != Some(decision.proof().vote.candidate) {
+                    return Err(BlossomError::FailedConsensus);
                 }
+                let signature = commit
+                    .body
+                    .epoch_signature
+                    .ok_or(BlossomError::FailedConsensus)?;
+                self.portable
+                    .entry(commit.header.sender)
+                    .or_insert(signature);
             }
         }
         Ok(())

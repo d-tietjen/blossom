@@ -1,5 +1,6 @@
 //! Bounded TCP node service, request routing, and consensus drivers.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -20,6 +21,7 @@ use crate::messages::Msg;
 use crate::overlay::{BroadcastReceipt, BroadcastReport};
 use crate::runtime::{EpochTarget, MultiGroupRuntime, NodeRuntime};
 use crate::service_client::TcpServiceClient;
+use crate::verified_view::envelope::ViewEnvelope;
 use crate::wire::{
     AddressBookUpdate, ApplicationRequest, ApplicationResponse, EncodedFrame, NodeHealth, NodePong,
     WireRequest, WireRequestFrame, WireResponse, read_encoded_frame,
@@ -42,6 +44,12 @@ pub struct TcpNode {
     application_handler: Option<ApplicationHandler>,
     driver_notify: Arc<Notify>,
     verified_dispatch_grace: Option<Arc<VerifiedDispatchGrace>>,
+    verified_decision_delivery: Arc<Mutex<Option<VerifiedDecisionDelivery>>>,
+}
+
+struct VerifiedDecisionDelivery {
+    key: (EpochTarget, HashType),
+    acknowledged: BTreeMap<crate::crypto::PubKey, Service>,
 }
 
 struct VerifiedDispatchGrace {
@@ -146,6 +154,7 @@ impl TcpNode {
             application_handler: None,
             driver_notify: Arc::new(Notify::new()),
             verified_dispatch_grace: None,
+            verified_decision_delivery: Default::default(),
         }
     }
 
@@ -157,6 +166,7 @@ impl TcpNode {
             application_handler: None,
             driver_notify: Arc::new(Notify::new()),
             verified_dispatch_grace: None,
+            verified_decision_delivery: Default::default(),
         }
     }
 
@@ -168,6 +178,7 @@ impl TcpNode {
             application_handler: None,
             driver_notify: Arc::new(Notify::new()),
             verified_dispatch_grace: None,
+            verified_decision_delivery: Default::default(),
         }
     }
 
@@ -182,6 +193,7 @@ impl TcpNode {
             application_handler: Some(Arc::new(handler)),
             driver_notify: Arc::new(Notify::new()),
             verified_dispatch_grace: None,
+            verified_decision_delivery: Default::default(),
         }
     }
 
@@ -455,9 +467,8 @@ impl TcpNode {
         }
         if self.runtime.uses_verified_views() {
             let targets = self.runtime.round_consensus_services(round)?;
-            for request in self.runtime.tick_verified_views()? {
-                self.broadcast_request_to(targets.clone(), request).await?;
-            }
+            let requests = self.runtime.tick_verified_views()?;
+            self.broadcast_verified_views(targets, requests).await?;
             return Ok(tick);
         }
         if self.runtime.trust_mode().is_trusted()
@@ -809,6 +820,106 @@ impl TcpNode {
     ) -> Result<BroadcastReport> {
         self.broadcast_request_to(targets, WireRequest::Message(msg))
             .await
+    }
+
+    async fn broadcast_verified_views(
+        &self,
+        targets: Vec<Service>,
+        requests: Vec<WireRequest>,
+    ) -> Result<()> {
+        let retry = {
+            let mut messages = requests.iter().flat_map(|request| match request {
+                WireRequest::VerifiedViews(messages) => messages.as_slice(),
+                _ => &[],
+            });
+            match (messages.next(), messages.next(), messages.next()) {
+                (
+                    Some(ViewEnvelope::Decision { proof, .. }),
+                    Some(portable @ ViewEnvelope::Portable { epoch, commit }),
+                    None,
+                ) if proof.vote.epoch == *epoch
+                    && commit.body.epoch_hash == Some(proof.vote.candidate)
+                    && requests
+                        .iter()
+                        .all(|request| matches!(request, WireRequest::VerifiedViews(_))) =>
+                {
+                    Some((
+                        (epoch.clone(), proof.vote.candidate),
+                        WireRequest::VerifiedViews(vec![portable.clone()]),
+                    ))
+                }
+                _ => None,
+            }
+        };
+        let Some((key, portable)) = retry else {
+            for request in requests {
+                self.broadcast_request_to(targets.clone(), request).await?;
+            }
+            return Ok(());
+        };
+
+        let (portable_targets, full_targets) = {
+            let mut delivery = self
+                .verified_decision_delivery
+                .lock()
+                .map_err(|_| BlossomError::Io("verified decision delivery lock poisoned".into()))?;
+            if delivery
+                .as_ref()
+                .is_some_and(|delivery| delivery.key != key)
+            {
+                *delivery = None;
+            }
+            let delivery = delivery.get_or_insert_with(|| VerifiedDecisionDelivery {
+                key: key.clone(),
+                acknowledged: BTreeMap::new(),
+            });
+            targets.into_iter().partition(|service| {
+                delivery.acknowledged.get(&service.public_key) == Some(service)
+            })
+        };
+
+        // A Decision acknowledgement means the receiver sealed that decision
+        // before replying. If it rejects a later portable retry, send both again.
+        let (full_acks, portable_acks) = tokio::try_join!(
+            self.broadcast_verified_view_frames(full_targets, requests),
+            self.broadcast_verified_view_frames(portable_targets, [portable]),
+        )?;
+        let mut delivery = self
+            .verified_decision_delivery
+            .lock()
+            .map_err(|_| BlossomError::Io("verified decision delivery lock poisoned".into()))?;
+        if let Some(delivery) = delivery.as_mut().filter(|delivery| delivery.key == key) {
+            delivery.acknowledged = full_acks
+                .into_iter()
+                .chain(portable_acks)
+                .map(|service| (service.public_key, service))
+                .collect();
+        }
+        Ok(())
+    }
+
+    async fn broadcast_verified_view_frames(
+        &self,
+        mut targets: Vec<Service>,
+        requests: impl IntoIterator<Item = WireRequest>,
+    ) -> Result<Vec<Service>> {
+        for request in requests {
+            if targets.is_empty() {
+                break;
+            }
+            // When framing separates Decision and Portable, only send Portable
+            // to the peers that acknowledged the preceding Decision frame.
+            targets = self
+                .broadcast_request_to(targets, request)
+                .await?
+                .receipts
+                .into_iter()
+                .filter_map(|receipt| {
+                    matches!(receipt.response, Ok(WireResponse::Ok)).then_some(receipt.service)
+                })
+                .collect();
+        }
+        Ok(targets)
     }
 
     async fn broadcast_request_to(
