@@ -898,7 +898,7 @@ impl TcpNode {
             return Ok(());
         };
 
-        let (portable_targets, full_targets) = {
+        let (portable_targets, full_targets): (Vec<Service>, Vec<Service>) = {
             let mut delivery = self
                 .verified_decision_delivery
                 .lock()
