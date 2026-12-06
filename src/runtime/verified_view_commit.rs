@@ -114,6 +114,10 @@ impl NodeRuntime {
             committee.contains(&block.body.validator)
                 && block.body.nonce == target.nonce
                 && block.body.last_epoch == target.last_epoch
+                && self
+                    .inner
+                    .verified_view_writer_payload_limit
+                    .is_none_or(|limit| block_within_payload_limit(block, limit))
         });
         Ok(blocks)
     }
@@ -319,12 +323,35 @@ impl NodeRuntime {
         if blocks.len() > parent.body.verifiers.len() {
             return Err(BlossomError::FailedConsensus);
         }
+        if let Some(limit) = self.inner.verified_view_writer_payload_limit
+            && blocks
+                .values()
+                .any(|block| !block_within_payload_limit(block, limit))
+        {
+            return Err(BlossomError::WireProtocol(format!(
+                "verified view block exceeds the {limit}-byte writer payload limit"
+            )));
+        }
         verify_candidate_blocks(parent, &blocks)?;
         let mut candidate =
             build_verified_epoch(parent, blocks, self.inner.consensus_node_removal_policy);
         candidate.set_hash();
         Ok(candidate)
     }
+}
+
+fn block_within_payload_limit(block: &Block, limit: usize) -> bool {
+    block
+        .body
+        .txs
+        .iter()
+        .try_fold(limit, |remaining, tx| {
+            let payload_len = tx.payload_len();
+            #[cfg(feature = "filtered-transactions")]
+            let payload_len = payload_len.max(usize::try_from(tx.committed_payload_len()).ok()?);
+            remaining.checked_sub(payload_len)
+        })
+        .is_some()
 }
 
 fn verify_candidate_blocks(parent: &Epoch, blocks: &BTreeMap<HashType, Block>) -> Result<()> {
@@ -404,6 +431,7 @@ fn view_target(parent: &Epoch) -> EpochTarget {
 mod tests {
     use super::*;
     use crate::verified_view::ViewVotePhase;
+    use crate::verified_view::envelope::{ViewEnvelope, view_proposer};
     use std::time::Duration;
 
     fn config(directory: &Path, identity: NodeIdentity) -> RuntimeConfig {
@@ -411,6 +439,104 @@ mod tests {
             .with_verified_vote_log_path(directory.join("vote.borsh"))
             .with_verified_epoch_log_path(directory.join("epochs"))
             .with_verified_view_log(directory.join("view.borsh"), Duration::from_secs(60))
+    }
+
+    #[test]
+    fn verified_view_enforces_writer_payload_limit_on_proposals_and_decisions() {
+        const LIMIT: usize = 8;
+        let directory = tempfile::tempdir().unwrap();
+        let writers: Vec<_> = (8000..8006)
+            .map(|port| NodeIdentity::generate("tcp", "127.0.0.1", port))
+            .collect();
+        let parent = genesis_epoch(writers.iter().cloned());
+        let committee = writers.iter().map(NodeIdentity::public_key).collect();
+        let target = view_target(&parent);
+        let proposer = view_proposer(&target, 0, &committee).unwrap();
+        let identity = writers
+            .iter()
+            .find(|writer| writer.public_key() == proposer)
+            .unwrap()
+            .clone();
+        let mut config =
+            config(directory.path(), identity).with_verified_view_writer_payload_limit(LIMIT);
+        config.genesis = Some(parent.clone());
+        let runtime = NodeRuntime::try_new(config).unwrap();
+
+        let blocks: BTreeMap<_, _> = writers
+            .iter()
+            .enumerate()
+            .map(|(index, writer)| {
+                let mut block = Block::empty_with_nonce(target.nonce);
+                block.body.last_epoch = target.last_epoch;
+                block.body.txs = vec![
+                    crate::Transaction::new(b"abcd"),
+                    crate::Transaction::new(if index == 0 {
+                        &b"efghi"[..]
+                    } else {
+                        &b"efgh"[..]
+                    }),
+                ];
+                block.sign_with(&writer.signer().unwrap());
+                (block.hash, block)
+            })
+            .collect();
+        {
+            let mut state = runtime.inner.state.write().unwrap();
+            let quorum = state.get_mut_quorum(&target.last_epoch, target.nonce, 0);
+            for (hash, block) in &blocks {
+                assert!(quorum.record_verified_block(*hash, block.clone()));
+            }
+        }
+        let proposal = runtime
+            .tick_verified_views()
+            .unwrap()
+            .into_iter()
+            .find_map(|request| match request {
+                WireRequest::VerifiedViews(messages) => {
+                    messages.into_iter().find_map(|message| match message {
+                        ViewEnvelope::Proposal(proposal) => Some(proposal),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            })
+            .expect("five admissible writers form a proposal");
+        assert_eq!(proposal.blocks.len(), 5);
+        assert!(
+            proposal
+                .blocks
+                .values()
+                .all(|block| { block.body.validator != writers[0].public_key() })
+        );
+
+        let mut inadmissible = build_verified_epoch(
+            &parent,
+            blocks.clone(),
+            runtime.inner.consensus_node_removal_policy,
+        );
+        inadmissible.set_hash();
+        let vote = ViewVote {
+            epoch: target,
+            view: 0,
+            candidate: inadmissible.hash,
+        };
+        let proof = ViewQuorum {
+            signatures: writers
+                .iter()
+                .map(|writer| {
+                    (
+                        writer.public_key(),
+                        vote.sign(ViewVotePhase::Commit, &writer.signer().unwrap()),
+                    )
+                })
+                .collect(),
+            vote,
+        };
+        assert!(matches!(
+            runtime.receive_verified_views(vec![ViewEnvelope::Decision { proof, blocks }]),
+            Err(BlossomError::WireProtocol(message)) if message.contains("writer payload limit")
+        ));
+        assert_eq!(runtime.epochchain().epochchain.len(), 1);
     }
 
     #[test]

@@ -285,6 +285,7 @@ impl NodeRuntime {
                 verified_vote_log,
                 verified_epoch_log,
                 verified_views,
+                verified_view_writer_payload_limit: config.verified_view_writer_payload_limit,
                 durable_block_store,
                 trusted_epoch_log,
                 trusted_transition_lock: Mutex::new(()),
