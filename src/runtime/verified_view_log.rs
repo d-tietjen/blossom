@@ -150,14 +150,35 @@ impl ViewFile {
 }
 
 pub(super) struct VerifiedViewLog {
-    path: PathBuf,
+    durable: Option<DurableViewFile>,
     voter: PubKey,
     state: ViewFile,
     failed: bool,
+}
+
+struct DurableViewFile {
+    path: PathBuf,
     _exclusive: File,
 }
 
 impl VerifiedViewLog {
+    pub(super) fn in_memory(
+        epoch: &EpochTarget,
+        committee: &BTreeSet<PubKey>,
+        signer: &SecretSigner,
+    ) -> Result<Self> {
+        let voter = signer.public_key();
+        if !committee.contains(&voter) {
+            return Err(BlossomError::UnknownSender);
+        }
+        Ok(Self {
+            durable: None,
+            voter,
+            state: ViewFile::new(epoch, committee),
+            failed: false,
+        })
+    }
+
     /// `epoch` and `committee` must come from the local durable certified head.
     pub(super) fn open(
         path: PathBuf,
@@ -195,11 +216,13 @@ impl VerifiedViewLog {
             state
         };
         let mut log = Self {
-            path,
+            durable: Some(DurableViewFile {
+                path,
+                _exclusive: exclusive,
+            }),
             voter,
             state,
             failed: false,
-            _exclusive: exclusive,
         };
         log.advance_epoch(epoch, committee, signer)?;
         Ok(log)
@@ -473,7 +496,9 @@ impl VerifiedViewLog {
     }
 
     fn replace(&mut self, next: ViewFile, signer: &SecretSigner) -> Result<()> {
-        if let Err(error) = write_state(&self.path, &next, signer) {
+        if let Some(durable) = &self.durable
+            && let Err(error) = write_state(&durable.path, &next, signer)
+        {
             self.failed = true;
             return Err(error);
         }
@@ -689,6 +714,29 @@ mod tests {
                 reports,
             }
         }
+    }
+
+    #[test]
+    fn memory_view_replays_signed_phases_and_fences_conflicts() {
+        let fixture = Fixture::new();
+        let signer = fixture.signer();
+        let mut log =
+            VerifiedViewLog::in_memory(&fixture.epoch, &fixture.committee, signer).unwrap();
+        let vote = fixture.vote(0, b"candidate");
+        let proposal = fixture.proposal(&vote, None);
+        let prepare = log.seal_proposal_prepare(&proposal, signer).unwrap();
+        assert_eq!(
+            log.seal_proposal_prepare(&proposal, signer).unwrap(),
+            prepare
+        );
+        let conflicting = fixture.proposal(&fixture.vote(0, b"other candidate"), None);
+        assert!(log.seal_proposal_prepare(&conflicting, signer).is_err());
+        let qc = fixture.qc(ViewVotePhase::Prepare, &vote);
+        let commit = log.seal_commit(&qc, signer).unwrap();
+        assert_eq!(log.seal_commit(&qc, signer).unwrap(), commit);
+        assert_eq!(log.enter_view(1, signer).unwrap().prepared, Some(qc));
+        assert!(log.seal_proposal_prepare(&proposal, signer).is_err());
+        assert!(log.local_commit().unwrap().is_none());
     }
 
     #[test]

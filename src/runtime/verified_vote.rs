@@ -15,16 +15,40 @@ struct VoteFile {
     vote: Option<Commit>,
 }
 
+impl VoteFile {
+    fn new(group: ConsensusGroupId, voter: PubKey) -> Self {
+        Self {
+            version: VERSION,
+            group,
+            voter,
+            vote: None,
+        }
+    }
+}
+
 pub(super) struct VerifiedVoteLog {
-    path: PathBuf,
+    durable: Option<DurableVoteFile>,
     file: VoteFile,
-    dispatch_path: PathBuf,
     dispatch: Option<Dispatch>,
     failed: bool,
+}
+
+struct DurableVoteFile {
+    path: PathBuf,
+    dispatch_path: PathBuf,
     _exclusive: File,
 }
 
 impl VerifiedVoteLog {
+    pub(super) fn in_memory(group: ConsensusGroupId, voter: PubKey) -> Self {
+        Self {
+            durable: None,
+            file: VoteFile::new(group, voter),
+            dispatch: None,
+            failed: false,
+        }
+    }
+
     pub(super) fn open(path: PathBuf, group: ConsensusGroupId, voter: PubKey) -> Result<Self> {
         let name = path
             .file_name()
@@ -55,12 +79,7 @@ impl VerifiedVoteLog {
                 VoteFile::try_from_slice(&bytes).map_err(vote_error)?
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                let file = VoteFile {
-                    version: VERSION,
-                    group,
-                    voter,
-                    vote: None,
-                };
+                let file = VoteFile::new(group, voter);
                 Self::write(&path, &file)?;
                 file
             }
@@ -108,12 +127,14 @@ impl VerifiedVoteLog {
             Err(err) => return Err(vote_error(err)),
         };
         Ok(Self {
-            path,
+            durable: Some(DurableVoteFile {
+                path,
+                dispatch_path,
+                _exclusive: exclusive,
+            }),
             file,
-            dispatch_path,
             dispatch,
             failed: false,
-            _exclusive: exclusive,
         })
     }
 
@@ -154,15 +175,22 @@ impl VerifiedVoteLog {
                 "another dispatch is already sealed for this epoch",
             ));
         }
-        let encoded = borsh::to_vec(dispatch).map_err(vote_error)?;
-        if encoded.len() > crate::wire::MAX_FRAME_SIZE {
+        if let Some(durable) = &self.durable {
+            let encoded = borsh::to_vec(dispatch).map_err(vote_error)?;
+            if encoded.len() > crate::wire::MAX_FRAME_SIZE {
+                return Err(vote_error("dispatch exceeds size limit"));
+            }
+            if let Err(error) =
+                snapshot::write_runtime_file_atomic(&durable.dispatch_path, |writer| {
+                    writer.write_all(&encoded).map_err(vote_error)
+                })
+            {
+                self.failed = true;
+                return Err(error);
+            }
+        } else if borsh::object_length(dispatch).map_err(vote_error)? > crate::wire::MAX_FRAME_SIZE
+        {
             return Err(vote_error("dispatch exceeds size limit"));
-        }
-        if let Err(error) = snapshot::write_runtime_file_atomic(&self.dispatch_path, |writer| {
-            writer.write_all(&encoded).map_err(vote_error)
-        }) {
-            self.failed = true;
-            return Err(error);
         }
         self.dispatch = Some(dispatch.clone());
         Ok(())
@@ -185,7 +213,9 @@ impl VerifiedVoteLog {
             }
         }
         self.file.vote = Some(proposed.clone());
-        if let Err(error) = Self::write(&self.path, &self.file) {
+        if let Some(durable) = &self.durable
+            && let Err(error) = Self::write(&durable.path, &self.file)
+        {
             self.failed = true;
             return Err(error);
         }
@@ -325,6 +355,38 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn memory_vote_replays_exact_vote_and_dispatch_and_fences_conflicts() {
+        let key = crate::crypto::Keypair::generate();
+        let signer = key.signer();
+        let voter = signer.public_key();
+        let identity = NodeIdentity::new(key.public, Some(key.secret), "tcp", "127.0.0.1", 1, true);
+        let runtime = NodeRuntime::try_new(RuntimeConfig::new(identity)).unwrap();
+        let target = runtime.next_epoch_target().unwrap();
+        let dispatch = runtime.dispatch_local_block(0).unwrap();
+        let mut log = VerifiedVoteLog::in_memory(target.group_id, voter);
+        log.seal_dispatch(&target, &dispatch).unwrap();
+        log.seal_dispatch(&target, &dispatch).unwrap();
+        assert!(log.blocks_submission(target.nonce));
+        assert_eq!(
+            borsh::to_vec(log.sealed_dispatch(&target).unwrap().unwrap()).unwrap(),
+            borsh::to_vec(&dispatch).unwrap()
+        );
+
+        let first = signed_vote(&signer, 4, b"parent", b"candidate");
+        log.reserve(first.clone()).unwrap().unwrap();
+        let same = signed_vote(&signer, 4, b"parent", b"candidate");
+        let replay = log.reserve(same).unwrap().unwrap();
+        assert_eq!(
+            borsh::to_vec(&replay).unwrap(),
+            borsh::to_vec(&first).unwrap()
+        );
+        let conflicting = signed_vote(&signer, 4, b"parent", b"other candidate");
+        assert!(log.reserve(conflicting).unwrap().is_none());
+        let older = signed_vote(&signer, 3, b"older parent", b"older candidate");
+        assert!(log.reserve(older).unwrap().is_none());
     }
 
     #[test]
