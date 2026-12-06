@@ -97,6 +97,10 @@ fn view_lock_error<T>(_: std::sync::PoisonError<T>) -> BlossomError {
     BlossomError::Io("verified view lock poisoned".into())
 }
 
+fn phase_deadline(timeout: Duration, view: u64) -> Instant {
+    Instant::now() + timeout.saturating_mul(1 << view.min(6))
+}
+
 type Blocks = BTreeMap<HashType, Block>;
 type Votes = BTreeMap<PubKey, (HashType, Signature)>;
 
@@ -302,6 +306,8 @@ impl VerifiedViewConsensus {
                 && let Some(prepare) = quorum(vote, &self.prepares, needed)
             {
                 self.log.seal_commit(&prepare, signer)?;
+                runtime.check_view_candidate_anchor(&proposal.candidate)?;
+                self.deadline = phase_deadline(self.timeout, view);
             }
             if let Some(committed) = self.log.local_commit()?.cloned() {
                 self.commits
@@ -346,6 +352,9 @@ impl VerifiedViewConsensus {
         {
             check_candidate_transport(&proposal.vote, &proposal.blocks, &self.committee)?;
             let candidate = self.candidate(runtime, &proposal.vote, proposal.blocks.clone())?;
+            // Monotonic deadlines do not survive restart. Restore one budget
+            // for the retained phase when restoring its candidate.
+            self.deadline = phase_deadline(self.timeout, proposal.vote.view);
             self.proposal = Some(ValidatedViewProposal {
                 proposal,
                 candidate,
@@ -373,8 +382,7 @@ impl VerifiedViewConsensus {
         self.clear_votes();
         self.reports
             .retain(|reported_view, _| *reported_view >= view);
-        let backoff = 1 << view.min(6);
-        self.deadline = Instant::now() + self.timeout.saturating_mul(backoff);
+        self.deadline = phase_deadline(self.timeout, view);
         Ok(())
     }
 
@@ -485,7 +493,12 @@ impl VerifiedViewConsensus {
             .signer
             .as_ref()
             .ok_or(BlossomError::MissingSecretKey)?;
+        let first_prepare = self.log.local_prepare()?.is_none();
         self.log.seal_proposal_prepare(&proposal.proposal, signer)?;
+        if first_prepare {
+            runtime.check_view_candidate_anchor(&proposal.candidate)?;
+            self.deadline = phase_deadline(self.timeout, proposal.proposal.vote.view);
+        }
         self.proposal = Some(proposal);
         Ok(())
     }
@@ -721,7 +734,117 @@ fn quorum(vote: &ViewVote, votes: &Votes, needed: usize) -> Option<ViewQuorum> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::verified_view::ViewVotePhase;
     use crate::wire::EncodedFrame;
+
+    #[test]
+    fn only_first_durable_view_phase_progress_refreshes_deadline() {
+        let directory = tempfile::tempdir().unwrap();
+        let writers: Vec<_> = (8000..8004)
+            .map(|port| NodeIdentity::generate("tcp", "127.0.0.1", port))
+            .collect();
+        let mut config = RuntimeConfig::new(writers[0].clone())
+            .with_verified_vote_log_path(directory.path().join("vote.borsh"))
+            .with_verified_epoch_log_path(directory.path().join("epochs"));
+        config.genesis = Some(genesis_epoch(writers.iter().cloned()));
+        let runtime = NodeRuntime::try_new(config).unwrap();
+        let (target, committee) = runtime.verified_view_context().unwrap();
+        let signer = writers[0].signer().unwrap();
+        let open_log = || {
+            VerifiedViewLog::open(
+                directory.path().join("view.borsh"),
+                &target,
+                &committee,
+                &signer,
+            )
+            .unwrap()
+        };
+        let timeout = Duration::from_secs(5);
+        let mut consensus =
+            VerifiedViewConsensus::new(target.clone(), committee.clone(), open_log(), timeout);
+        let blocks = writers
+            .iter()
+            .map(|writer| {
+                let mut block = Block::empty_with_nonce(target.nonce);
+                block.body.last_epoch = target.last_epoch;
+                block
+                    .body
+                    .txs
+                    .push(crate::Transaction::new(b"phase progress"));
+                block.sign_with(&writer.signer().unwrap());
+                (block.hash, block)
+            })
+            .collect::<Blocks>();
+        let candidate = runtime
+            .verified_view_candidate(&target, blocks.clone())
+            .unwrap();
+        let vote = ViewVote {
+            epoch: target.clone(),
+            view: 0,
+            candidate: candidate.hash(),
+        };
+        let proposer = view_proposer(&target, 0, &committee).unwrap();
+        let proposer_signer = writers
+            .iter()
+            .find(|writer| writer.public_key() == proposer)
+            .unwrap()
+            .signer()
+            .unwrap();
+        let proposal = ViewProposal::sign(vote.clone(), blocks, None, &proposer_signer).unwrap();
+        let stalled = Instant::now() - Duration::from_secs(1);
+        consensus.deadline = stalled;
+        let proposal_started = Instant::now();
+        consensus
+            .receive(&runtime, ViewEnvelope::Proposal(proposal.clone()))
+            .unwrap();
+        assert!(consensus.log.local_prepare().unwrap().is_some());
+        assert!(consensus.deadline >= proposal_started + timeout);
+
+        let unchanged = Instant::now() + Duration::from_secs(600);
+        consensus.deadline = unchanged;
+        consensus
+            .receive(&runtime, ViewEnvelope::Proposal(proposal))
+            .unwrap();
+        assert_eq!(consensus.deadline, unchanged);
+        for writer in &writers[1..] {
+            let writer_signer = writer.signer().unwrap();
+            consensus
+                .receive(
+                    &runtime,
+                    ViewEnvelope::Prepare {
+                        vote: vote.clone(),
+                        voter: writer.public_key(),
+                        signature: vote.sign(ViewVotePhase::Prepare, &writer_signer),
+                    },
+                )
+                .unwrap();
+            assert_eq!(consensus.deadline, unchanged);
+        }
+        let commit_started = Instant::now();
+        consensus.tick(&runtime).unwrap();
+        assert!(consensus.log.local_commit().unwrap().is_some());
+        assert!(consensus.deadline >= commit_started + timeout);
+        assert!(consensus.deadline < unchanged);
+        consensus.deadline = unchanged;
+        consensus.tick(&runtime).unwrap();
+        assert_eq!(consensus.deadline, unchanged);
+
+        drop(consensus);
+        let log = open_log();
+        let mut recovered = VerifiedViewConsensus::new(target, committee, log, timeout);
+        recovered.deadline = stalled;
+        let recovery_started = Instant::now();
+        recovered.sync(&runtime).unwrap();
+        assert!(recovered.log.local_commit().unwrap().is_some());
+        assert!(recovered.deadline >= recovery_started + timeout);
+        recovered.deadline = stalled;
+        recovered.sync(&runtime).unwrap();
+        assert_eq!(recovered.deadline, stalled);
+        let change_started = Instant::now();
+        recovered.tick(&runtime).unwrap();
+        assert_eq!(recovered.log.current_view().unwrap(), 1);
+        assert!(recovered.deadline >= change_started + timeout * 2);
+    }
 
     #[test]
     fn split_verified_view_frames_preserves_wire_size_and_order() {
