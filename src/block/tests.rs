@@ -74,6 +74,22 @@ fn fair_order_test_blocks(count: usize) -> BTreeMap<HashType, Block> {
 }
 
 #[cfg(feature = "fair-block-ordering")]
+fn update_modulo_seed_reference(
+    hasher: &mut ProtocolHasher,
+    bytes: &[u8],
+    modulo: u64,
+    byte_index: &mut u64,
+) {
+    let mut transcript = Vec::with_capacity(bytes.len() * 9);
+    for byte in bytes {
+        transcript.extend_from_slice(&(*byte_index % modulo).to_le_bytes());
+        transcript.push(*byte);
+        *byte_index = byte_index.wrapping_add(1);
+    }
+    hasher.update(transcript);
+}
+
+#[cfg(feature = "fair-block-ordering")]
 fn materialized_fair_block_order_seed(blocks: &BTreeMap<HashType, Block>) -> HashType {
     let transaction_count = fair_order_transaction_count(blocks);
     let modulo = transaction_count.max(1);
@@ -85,8 +101,8 @@ fn materialized_fair_block_order_seed(blocks: &BTreeMap<HashType, Block>) -> Has
     for (block_hash, block) in blocks {
         let mut block_bytes = Vec::with_capacity(block.fair_order_encoded_len());
         block.append_fair_order_bytes_to(&mut block_bytes);
-        update_modulo_seed(&mut hasher, block_hash.as_ref(), modulo, &mut byte_index);
-        update_modulo_seed(&mut hasher, &block_bytes, modulo, &mut byte_index);
+        update_modulo_seed_reference(&mut hasher, block_hash.as_ref(), modulo, &mut byte_index);
+        update_modulo_seed_reference(&mut hasher, &block_bytes, modulo, &mut byte_index);
     }
     hasher.finalize()
 }
@@ -358,6 +374,57 @@ fn fair_order_seed_streaming_matches_materialized_transcript() {
     assert_eq!(
         fair_block_order_seed(&blocks),
         materialized_fair_block_order_seed(&blocks)
+    );
+}
+
+#[test]
+#[cfg(feature = "fair-block-ordering")]
+fn fair_order_seed_matches_reference_across_chunks_and_wrapping_indices() {
+    let input: Vec<_> = (0..513).map(|index| (index % 251) as u8).collect();
+    for modulo in [1, 2, 3, 257, 65_537, u64::MAX] {
+        for start in [0, 17, 126, u64::MAX - 128, u64::MAX - 1, u64::MAX] {
+            for len in [0, 1, 2, 127, 128, 129, 256, input.len()] {
+                let bytes = &input[..len];
+                let mut expected_index = start;
+                let mut reference = ProtocolHasher::new();
+                update_modulo_seed_reference(&mut reference, bytes, modulo, &mut expected_index);
+                let expected = reference.finalize();
+
+                let mut index = start;
+                let mut hasher = ProtocolHasher::new();
+                update_modulo_seed(&mut hasher, bytes, modulo, &mut index);
+                assert_eq!(
+                    hasher.finalize(),
+                    expected,
+                    "modulo={modulo}, start={start}, len={len}"
+                );
+                assert_eq!(index, expected_index);
+
+                let mut index = start;
+                let mut split = ProtocolHasher::new();
+                for chunk in bytes.chunks(129) {
+                    update_modulo_seed(&mut split, chunk, modulo, &mut index);
+                }
+                assert_eq!(split.finalize(), expected);
+                assert_eq!(index, expected_index);
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(all(
+    feature = "fair-block-ordering",
+    not(all(feature = "insecure-fast-hash", not(feature = "post-quantum")))
+))]
+fn fair_order_seed_wrapping_transcript_matches_sha256_golden() {
+    let mut index = u64::MAX - 2;
+    let mut hasher = ProtocolHasher::new();
+    update_modulo_seed(&mut hasher, &[4, 21, 37, 128, 255, 99], 257, &mut index);
+    assert_eq!(index, 3);
+    assert_eq!(
+        hex::encode(hasher.finalize().as_ref()),
+        "7ca1b5d606bc47798a1e0d531f6ed5c79e7e1a2bb56228e19c853671d4d76902"
     );
 }
 

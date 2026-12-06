@@ -866,14 +866,25 @@ fn update_modulo_seed(
     const MODULO_CHUNK_ENTRIES: usize = 128;
     const MODULO_CHUNK_BYTES: usize = MODULO_ENTRY_BYTES * MODULO_CHUNK_ENTRIES;
 
+    if bytes.is_empty() {
+        return;
+    }
     let mut chunk = [0u8; MODULO_CHUNK_BYTES];
     let mut chunk_len = 0usize;
+    let mut index = *byte_index;
+    let mut remainder = index % modulo;
 
     for byte in bytes {
-        chunk[chunk_len..chunk_len + 8].copy_from_slice(&(*byte_index % modulo).to_le_bytes());
+        chunk[chunk_len..chunk_len + 8].copy_from_slice(&remainder.to_le_bytes());
         chunk[chunk_len + 8] = *byte;
         chunk_len += MODULO_ENTRY_BYTES;
-        *byte_index = byte_index.wrapping_add(1);
+        index = index.wrapping_add(1);
+        remainder += 1;
+        // The historical transcript reduces the wrapped index, so wrapping
+        // the index itself resets the remainder even for a non-power-of-two modulus.
+        if remainder == modulo || index == 0 {
+            remainder = 0;
+        }
 
         if chunk_len == MODULO_CHUNK_BYTES {
             hasher.update(chunk);
@@ -884,6 +895,7 @@ fn update_modulo_seed(
     if chunk_len > 0 {
         hasher.update(&chunk[..chunk_len]);
     }
+    *byte_index = index;
 }
 
 #[derive(Serialize, Deserialize, BorshSerialize, BorshDeserialize, Debug, Clone)]
