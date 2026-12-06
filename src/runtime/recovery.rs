@@ -102,7 +102,7 @@ impl NodeRuntime {
         if limit == 0 {
             return Ok(empty);
         }
-        let frame_limit = crate::wire::configured_max_frame_size();
+        let frame_limit = crate::wire::configured_max_frame_size().min(u32::MAX as usize);
         let empty_framed_len = crate::wire::wire_response_framed_len(
             &crate::wire::WireResponse::CertifiedEpochSuffix(empty.clone()),
         )?;

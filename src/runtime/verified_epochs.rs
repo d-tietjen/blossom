@@ -765,6 +765,18 @@ mod tests {
 
         let first_path = record_path(&directory, epochs[0].body.nonce);
         let original = fs::read(&first_path).unwrap();
+        let one_epoch_budget = original.len() - std::mem::size_of::<u16>();
+        {
+            let log = runtime.inner.verified_epoch_log.as_ref().unwrap();
+            let log = log.lock().unwrap();
+            let exact = log.detached_range(1, 2, one_epoch_budget).unwrap();
+            assert_eq!(exact.len(), 1);
+            assert_eq!(exact.wire_len(), one_epoch_budget);
+            assert!(matches!(
+                log.detached_range(1, 2, one_epoch_budget - 1),
+                Err(BlossomError::InvalidFrameSize(_))
+            ));
+        }
         let mut altered = original.clone();
         *altered.last_mut().unwrap() ^= 1;
         fs::write(&first_path, altered).unwrap();
