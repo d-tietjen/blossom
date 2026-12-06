@@ -162,7 +162,7 @@ struct DurableViewFile {
 }
 
 impl DurableViewFile {
-    fn lock(path: PathBuf) -> Result<Self> {
+    fn lock(path: PathBuf, initialize: bool) -> Result<Option<(Self, bool)>> {
         let path = std::path::absolute(path).map_err(log_error)?;
         let name = path
             .file_name()
@@ -171,19 +171,34 @@ impl DurableViewFile {
         let parent = path
             .parent()
             .ok_or_else(|| log_error("missing parent directory"))?;
-        create_parents(parent)?;
-        let exclusive = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(parent.join(format!(".{name}.lock")))
-            .map_err(log_error)?;
+        let marker = parent.join(format!(".{name}.lock"));
+        let mut options = OpenOptions::new();
+        options.read(true).write(true);
+        let (exclusive, created_marker) = match options.open(&marker) {
+            Ok(file) => (file, false),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                if !initialize && !path.try_exists().map_err(log_error)? {
+                    return Ok(None);
+                }
+                create_parents(parent)?;
+                match options.clone().create_new(true).open(&marker) {
+                    Ok(file) => (file, true),
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                        (options.open(&marker).map_err(log_error)?, false)
+                    }
+                    Err(error) => return Err(log_error(error)),
+                }
+            }
+            Err(error) => return Err(log_error(error)),
+        };
         exclusive.try_lock().map_err(log_error)?;
-        Ok(Self {
-            path,
-            _exclusive: exclusive,
-        })
+        Ok(Some((
+            Self {
+                path,
+                _exclusive: exclusive,
+            },
+            created_marker,
+        )))
     }
 }
 
@@ -216,11 +231,17 @@ impl VerifiedViewLog {
         if !committee.contains(&voter) {
             return Err(BlossomError::UnknownSender);
         }
-        let durable = DurableViewFile::lock(path)?;
+        let (durable, created_marker) = DurableViewFile::lock(path, true)?
+            .ok_or_else(|| log_error("could not initialize signing journal"))?;
         let state = if let Some(state) = read_state(&durable.path, &voter)? {
             state.verify(&voter)?;
             state
         } else {
+            if !created_marker {
+                return Err(log_error(
+                    "signing journal is missing while its lock marker exists",
+                ));
+            }
             let state = ViewFile::new(epoch, committee);
             write_state(&durable.path, &state, signer)?;
             state
@@ -241,13 +262,11 @@ impl VerifiedViewLog {
         committee: &BTreeSet<PubKey>,
         voter: PubKey,
     ) -> Result<Option<Self>> {
-        if !path.try_exists().map_err(log_error)? {
-            return Ok(None);
-        }
-        let durable = DurableViewFile::lock(path)?;
-        let Some(state) = read_state(&durable.path, &voter)? else {
+        let Some((durable, _)) = DurableViewFile::lock(path, false)? else {
             return Ok(None);
         };
+        let state = read_state(&durable.path, &voter)?
+            .ok_or_else(|| log_error("signing journal is missing while its lock marker exists"))?;
         if state.epoch != *target || state.committee != *committee {
             return Ok(None);
         }
@@ -929,6 +948,53 @@ mod tests {
         assert_eq!(
             borsh::to_vec(reopened.highest_prepared_proposal().unwrap().unwrap()).unwrap(),
             borsh::to_vec(&next_proposal).unwrap()
+        );
+    }
+
+    #[test]
+    fn lifetime_marker_blocks_initialization_after_journal_loss() {
+        let fixture = Fixture::new();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("epoch.view");
+        let marker = temp.path().join(".epoch.view.lock");
+        let signer = fixture.signer();
+        let restore = || {
+            VerifiedViewLog::restore_for_target(
+                path.clone(),
+                &fixture.epoch,
+                &fixture.committee,
+                signer.public_key(),
+            )
+        };
+        assert!(restore().unwrap().is_none());
+        assert!(!path.exists());
+        assert!(!marker.exists());
+
+        let mut log = fixture.open(&path);
+        let vote = fixture.vote(0, b"retained candidate");
+        let prepare = log
+            .seal_proposal_prepare(&fixture.proposal(&vote, None), signer)
+            .unwrap();
+        drop(log);
+        let original = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(marker.exists());
+
+        let open =
+            || VerifiedViewLog::open(path.clone(), &fixture.epoch, &fixture.committee, signer);
+        for result in [restore().map(|_| ()), open().map(|_| ())] {
+            assert!(matches!(
+                result,
+                Err(BlossomError::Io(message)) if message.contains("signing journal is missing")
+            ));
+        }
+        assert!(!path.exists());
+        assert!(marker.exists());
+
+        fs::write(&path, original).unwrap();
+        assert_eq!(
+            restore().unwrap().unwrap().local_prepare().unwrap(),
+            Some(&prepare)
         );
     }
 
