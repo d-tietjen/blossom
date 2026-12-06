@@ -44,6 +44,9 @@ impl NodeRuntime {
                 "certified epoch suffixes require verified consensus mode".to_string(),
             ));
         }
+        if self.inner.background_verified_storage.is_some() {
+            return self.background_certified_epoch_suffix(anchor_hash, anchor_nonce, max_epochs);
+        }
         let state = self.inner.state.read().expect("state lock poisoned");
         let anchor_index = state
             .epochchain
@@ -62,6 +65,92 @@ impl NodeRuntime {
                 .cloned()
                 .collect(),
         })
+    }
+
+    fn background_certified_epoch_suffix(
+        &self,
+        anchor_hash: HashType,
+        anchor_nonce: Nonce,
+        max_epochs: usize,
+    ) -> Result<CertifiedEpochSuffix> {
+        let first_index = usize::try_from(anchor_nonce.value())
+            .ok()
+            .and_then(|index| index.checked_add(1))
+            .ok_or(BlossomError::InvalidEpochNonce)?;
+        let (limit, state_len) = {
+            let state = self.inner.state.read().expect("state lock poisoned");
+            let chain = &state.epochchain.epochchain;
+            if !chain.get(first_index - 1).is_some_and(|anchor| {
+                anchor.hash == anchor_hash && anchor.body.nonce == anchor_nonce
+            }) {
+                return Err(BlossomError::InvalidEpochNonce);
+            }
+            (
+                max_epochs
+                    .min(MAX_CERTIFIED_EPOCH_SUFFIX)
+                    .min(chain.len().saturating_sub(first_index)),
+                chain.len(),
+            )
+        };
+        let empty = CertifiedEpochSuffix {
+            version: CERTIFIED_EPOCH_SUFFIX_VERSION,
+            group_id: self.inner.group_id,
+            anchor_hash,
+            anchor_nonce,
+            epochs: Vec::new(),
+        };
+        if limit == 0 {
+            return Ok(empty);
+        }
+        let frame_limit = crate::wire::configured_max_frame_size().min(u32::MAX as usize);
+        let empty_framed_len = crate::wire::wire_response_framed_len(
+            &crate::wire::WireResponse::CertifiedEpochSuffix(empty.clone()),
+        )?;
+        let empty_payload_len = empty_framed_len - crate::wire::FRAME_PREFIX_BYTES;
+        let mut remaining = frame_limit
+            .checked_sub(empty_payload_len)
+            .ok_or(BlossomError::InvalidFrameSize(empty_payload_len))?;
+        let log = self.inner.verified_epoch_log.as_ref().ok_or_else(|| {
+            BlossomError::InvalidConfiguration(
+                "background verified storage requires an epoch archive".into(),
+            )
+        })?;
+        let (durable_count, detached) = {
+            let log = log
+                .lock()
+                .map_err(|_| BlossomError::Io("verified epoch log lock poisoned".into()))?;
+            (
+                log.count(),
+                log.detached_range(first_index, limit, remaining)?,
+            )
+        };
+        remaining -= detached.wire_len();
+        let next_index = first_index + detached.len();
+        let mut tail = Vec::new();
+        if next_index >= durable_count && next_index < state_len && detached.len() < limit {
+            let state = self.inner.state.read().expect("state lock poisoned");
+            for epoch in state.epochchain.epochchain[next_index..state_len]
+                .iter()
+                .take(limit - detached.len())
+            {
+                let encoded_len = borsh::object_length(epoch)
+                    .map_err(|error| BlossomError::WireProtocol(error.to_string()))?;
+                if encoded_len > remaining {
+                    if next_index == first_index && tail.is_empty() {
+                        return Err(BlossomError::InvalidFrameSize(
+                            empty_payload_len.saturating_add(encoded_len),
+                        ));
+                    }
+                    break;
+                }
+                remaining -= encoded_len;
+                tail.push(epoch.clone());
+            }
+        }
+        let mut suffix = empty;
+        suffix.epochs = detached.read()?;
+        suffix.epochs.extend(tail);
+        Ok(suffix)
     }
 
     /// Validates and atomically installs a certified verified-mode suffix.
