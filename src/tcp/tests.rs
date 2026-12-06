@@ -531,10 +531,11 @@ async fn group_scoped_service_client_uses_one_multi_group_listener() {
     let mut root_config = RuntimeConfig::new(identities[0].clone());
     root_config.genesis = Some(root_genesis);
     let mut subnet_config = RuntimeConfig::for_group(identities[0].clone(), subnet_id);
-    subnet_config.genesis = Some(subnet_genesis);
+    subnet_config.genesis = Some(subnet_genesis.clone());
+    let receiver = NodeRuntime::new(subnet_config);
     let node = TcpMultiGroupNode::new(MultiGroupRuntime::with_groups(
         NodeRuntime::new(root_config),
-        [NodeRuntime::new(subnet_config)],
+        [receiver.clone()],
     ));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -546,12 +547,59 @@ async fn group_scoped_service_client_uses_one_multi_group_listener() {
         address.ip().to_string(),
         address.port(),
     );
-    let pong = TcpServiceClient::new()
-        .for_group(subnet_id)
+    let client = TcpServiceClient::new().for_group(subnet_id);
+    let pong = client
         .ping(&service, crate::NodePing::new(91))
         .await
         .unwrap();
     assert_eq!(pong.group_id, subnet_id);
     assert_eq!(pong.nonce, 91);
+
+    let mut sender_config = RuntimeConfig::for_group(identities[1].clone(), subnet_id);
+    sender_config.genesis = Some(subnet_genesis);
+    let sender = NodeRuntime::try_new_with_network_client(sender_config, client.clone()).unwrap();
+    sender.register_service(service.clone());
+    let report = sender
+        .broadcast_request(
+            WireRequest::Ping(crate::NodePing::new(92)),
+            FanOutStrategy::direct([service.public_key]),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        report.receipts.as_slice(),
+        [receipt] if matches!(&receipt.response, Ok(WireResponse::Pong(pong))
+            if pong.group_id == subnet_id && pong.nonce == 92)
+    ));
+
+    // Membership admissions require the ordinary codec even when hot wire is enabled.
+    let target = sender.next_epoch_target().unwrap();
+    let joiner = Keypair::generate();
+    let joiner_service = Service::new(
+        ServiceKind::Consensus,
+        joiner.public,
+        "tcp",
+        "127.0.0.1",
+        9100,
+    );
+    let admission = crate::NodeAdmission::signed_for_consensus_service(
+        joiner_service,
+        target.last_epoch,
+        target.nonce,
+        &joiner.signer(),
+    )
+    .unwrap();
+    sender.stage_node_admission(admission).unwrap();
+    let dispatch = sender.dispatch_local_block(0).unwrap();
+    let report = TcpNode::with_services(sender, client)
+        .broadcast_message_to(vec![service], Msg::Dispatch(dispatch))
+        .await
+        .unwrap();
+    assert_eq!(report.accepted(), 1, "{:?}", report.receipts);
+    assert!(
+        receiver
+            .has_peer_consensus_work_for_target(&target)
+            .unwrap()
+    );
     server.abort();
 }

@@ -16,11 +16,12 @@ use crate::availability::{
 use crate::block::Block;
 use crate::error::{BlossomError, Result};
 use crate::group::ConsensusGroupId;
+use crate::messages::Msg;
 use crate::nonce::Nonce;
 use crate::tcp::{DEFAULT_TCP_REQUEST_TIMEOUT, TcpConnection};
 use crate::wire::{
     ApplicationRequest, ApplicationResponse, EncodedFrame, NodePing, NodePong, WireRequest,
-    WireResponse,
+    WireResponse, hot_wire_codec_enabled,
 };
 
 const CONNECT_ATTEMPTS: usize = 4;
@@ -117,23 +118,31 @@ impl TcpServiceClient {
     }
 
     pub async fn request(&self, service: &Service, request: &WireRequest) -> Result<WireResponse> {
-        let grouped;
-        let request = if let Some(group_id) = self.group_id {
-            if matches!(request, WireRequest::Group { .. }) {
-                return Err(BlossomError::WireProtocol(
-                    "a group-routed TCP client cannot wrap an already grouped request".to_string(),
-                ));
-            }
-            grouped = WireRequest::Group {
-                group_id,
-                request: Box::new(request.clone()),
-            };
-            &grouped
-        } else {
-            request
-        };
-        let frame = EncodedFrame::encode_wire_request(request)?;
+        let frame = self.encode_request_frame(request)?;
         self.request_frame(service, &frame).await
+    }
+
+    pub(crate) fn encode_request_frame(&self, request: &WireRequest) -> Result<EncodedFrame> {
+        let Some(group_id) = self.group_id else {
+            return EncodedFrame::encode_wire_request(request);
+        };
+        if matches!(request, WireRequest::Group { .. }) {
+            return Err(BlossomError::WireProtocol(
+                "a group-routed TCP client cannot wrap an already grouped request".to_string(),
+            ));
+        }
+        // The shared listener routes an actual hot Dispatch by its parent epoch.
+        // Ordinary frames, including Dispatch fallback, carry the explicit group.
+        if matches!(request, WireRequest::Message(Msg::Dispatch(_)))
+            && hot_wire_codec_enabled()
+            && let Some(frame) = EncodedFrame::encode_hot_wire_request(request)?
+        {
+            return Ok(frame);
+        }
+        EncodedFrame::encode(&WireRequest::Group {
+            group_id,
+            request: Box::new(request.clone()),
+        })
     }
 
     pub async fn request_frame(
