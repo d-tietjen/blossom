@@ -1289,7 +1289,7 @@ fn produced_stage_messages_drive_verification_proposal_and_commit() {
         .unwrap();
     assert!(runtime.try_produce_proposal(0).unwrap().is_none());
     runtime
-        .schedule_proposal_retry(0, local_proposal.header.signature.clone())
+        .schedule_proposal_retry(0, local_proposal.header.signature.owned_signature())
         .unwrap();
     let retried_proposal = runtime
         .try_produce_proposal(0)

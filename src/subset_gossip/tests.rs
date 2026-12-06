@@ -45,11 +45,22 @@ fn subset_gossip_converges_metadata_and_repairs_payloads() {
     let report = run_subset_gossip(config).unwrap();
 
     assert_eq!(report.rows.len(), 2);
+    assert!(report.rows.iter().any(|row| row.subset_repair_batches > 0));
     for row in report.rows {
         assert!(row.metadata_converged);
         assert!(row.subset_payloads_complete_after_repair);
         assert_eq!(row.subset_missing_payloads_after_repair, 0);
-        assert!(row.subset_wire_bytes <= row.full_wire_bytes);
+        assert!(row.subset_dispatch_bytes <= row.full_dispatch_bytes);
+
+        // Each repair batch sends a signed fetch and a signed delivery.
+        let signed_frame_bytes = FRAME_PREFIX_BYTES + crate::crypto::SIGNATURE_LENGTH;
+        let minimum_repair_bytes = 2 * signed_frame_bytes * row.subset_repair_batches
+            + row.subset_missing_payloads_before_repair * row.command_bytes;
+        assert!(row.subset_repair_bytes >= minimum_repair_bytes);
+        assert_eq!(
+            row.subset_wire_bytes,
+            row.subset_dispatch_bytes + row.control_bytes + row.subset_repair_bytes,
+        );
     }
 }
 
@@ -587,6 +598,61 @@ fn prefill_dispatch_survives_two_byzantine_route_withholders_for_q8() {
     assert!(row.metadata_converged);
     assert!(row.subset_payloads_complete_before_repair);
     assert_eq!(row.subset_missing_payloads_before_repair, 0);
+}
+
+#[test]
+fn prefill_dispatch_seeds_each_first_live_q8_quorum_within_budget() {
+    let config = SubsetGossipConfig {
+        nodes: 144,
+        quorum_size: 8,
+        prefill_mode: SubsetPrefillMode::PrefillDispatch,
+        prefill_byzantine_withholders_per_branch: 2,
+        ..SubsetGossipConfig::default()
+    };
+    let nodes = build_nodes(config.seed, config.nodes);
+    let topology = round_quorums(
+        &nodes
+            .iter()
+            .map(|node| node.keypair.public)
+            .collect::<Vec<_>>(),
+        HashType::default(),
+        config.shuffle,
+        config.quorum_size,
+    );
+    let first_active_round = consensus_start_round(&config, topology.len());
+    let fanout = prefill_dispatch_fanout(&config, topology.len());
+    let route_width = prefill_dispatch_route_width(&config);
+
+    assert_eq!(first_active_round, 1);
+    assert_eq!(topology[first_active_round].len(), 16);
+    assert_eq!(fanout, 55);
+    assert_eq!(route_width, 3);
+
+    for sender in 0..config.nodes {
+        let recipients =
+            prefill_dispatch_recipients(0, &config, &topology, first_active_round, sender, fanout);
+        assert!(recipients.len() <= fanout, "sender={sender}");
+        for quorum in &topology[first_active_round] {
+            let holders = quorum
+                .iter()
+                .filter(|member| **member == sender || recipients.contains(*member))
+                .count();
+            assert!(
+                holders >= route_width,
+                "sender={sender} quorum={quorum:?} holders={holders}"
+            );
+        }
+    }
+
+    let limited = prefill_dispatch_recipients(0, &config, &topology, first_active_round, 0, 46);
+    assert_eq!(limited.len(), 46);
+    assert!(topology[first_active_round].iter().any(|quorum| {
+        quorum
+            .iter()
+            .filter(|member| **member == 0 || limited.contains(*member))
+            .count()
+            < route_width
+    }));
 }
 
 #[test]

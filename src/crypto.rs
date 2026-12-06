@@ -236,6 +236,17 @@ pub struct Signature(pub [u8; SIGNATURE_LENGTH]);
 pub struct Signature(pub Arc<[u8; SIGNATURE_LENGTH]>);
 
 impl Signature {
+    pub(crate) fn owned_signature(&self) -> Self {
+        #[cfg(feature = "post-quantum")]
+        {
+            self.clone()
+        }
+        #[cfg(not(feature = "post-quantum"))]
+        {
+            *self
+        }
+    }
+
     pub fn from_bytes(bytes: [u8; SIGNATURE_LENGTH]) -> Self {
         #[cfg(feature = "post-quantum")]
         return Self(Arc::new(bytes));
@@ -631,7 +642,7 @@ mod tests {
         assert!(verify_batch(&messages, &signatures, &public_keys).is_ok());
 
         let mut bad = signatures.clone();
-        bad[0] = signatures[1].clone();
+        bad[0] = signatures[1].owned_signature();
         assert!(verify_batch(&messages, &bad, &public_keys).is_err());
     }
 

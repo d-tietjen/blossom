@@ -557,7 +557,7 @@ impl TcpNode {
             return Ok(tick);
         }
         if let Some(proposal) = self.runtime.try_produce_proposal(round)? {
-            let signature = proposal.header.signature.clone();
+            let signature = proposal.header.signature.owned_signature();
             let report = self
                 .broadcast_round_message(round, Msg::Proposal(proposal))
                 .await?;
@@ -570,7 +570,7 @@ impl TcpNode {
             return Ok(tick);
         }
         if let Some(proposal) = self.runtime.try_produce_false_proposal(round)? {
-            let signature = proposal.header.signature.clone();
+            let signature = proposal.header.signature.owned_signature();
             let report = self
                 .broadcast_round_message(round, Msg::Proposal(proposal))
                 .await?;

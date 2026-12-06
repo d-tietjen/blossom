@@ -246,7 +246,7 @@ impl NodeRuntime {
                     .verifiers
                     .get_index_from_key(validator)
                     .ok_or(BlossomError::UnknownSender)?;
-                Ok((index, signature.clone()))
+                Ok((index, signature.owned_signature()))
             })
             .collect::<Result<_>>()?;
         epoch.verify_certificate(parent)?;
@@ -870,7 +870,7 @@ mod tests {
             borsh::to_vec(&replay).unwrap()
         );
         let signature = replay.body.epoch_signature.unwrap();
-        let shares = BTreeMap::from([(replay.header.sender, signature.clone())]);
+        let shares = BTreeMap::from([(replay.header.sender, signature.owned_signature())]);
         let invalid_shares = BTreeMap::from([(replay.header.sender, Signature::default())]);
         assert!(
             runtime

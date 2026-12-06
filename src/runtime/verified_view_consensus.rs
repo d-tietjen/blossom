@@ -431,9 +431,10 @@ impl VerifiedViewConsensus {
             }
         }
         if let Some(prepared) = self.log.local_prepare()?.cloned() {
-            self.prepares
-                .entry(voter)
-                .or_insert((prepared.vote.candidate, prepared.signature.clone()));
+            self.prepares.entry(voter).or_insert((
+                prepared.vote.candidate,
+                prepared.signature.owned_signature(),
+            ));
             outgoing.push(ViewEnvelope::Prepare {
                 vote: prepared.vote,
                 voter,
@@ -451,9 +452,10 @@ impl VerifiedViewConsensus {
                 self.deadline = phase_deadline(self.timeout, view);
             }
             if let Some(committed) = self.log.local_commit()?.cloned() {
-                self.commits
-                    .entry(voter)
-                    .or_insert((committed.vote.candidate, committed.signature.clone()));
+                self.commits.entry(voter).or_insert((
+                    committed.vote.candidate,
+                    committed.signature.owned_signature(),
+                ));
                 outgoing.push(ViewEnvelope::Commit {
                     vote: committed.vote,
                     voter,
@@ -718,7 +720,8 @@ impl VerifiedViewConsensus {
         let signature = commit
             .body
             .epoch_signature
-            .clone()
+            .as_ref()
+            .map(Signature::owned_signature)
             .ok_or(BlossomError::FailedConsensus)?;
         self.portable
             .entry(commit.header.sender)
@@ -831,7 +834,7 @@ fn check_candidate_transport(
         vote: vote.clone(),
         signatures: committee
             .iter()
-            .map(|voter| (*voter, signature.clone()))
+            .map(|voter| (*voter, signature.owned_signature()))
             .collect(),
     };
     check_view_frame(
@@ -844,7 +847,7 @@ fn check_candidate_transport(
     let next_view = vote.view.saturating_add(1);
     let report = ViewChangeReport {
         prepared: Some(proof),
-        signature: signature.clone(),
+        signature: signature.owned_signature(),
     };
     check_view_frame(
         &ViewEnvelope::ViewChange {
@@ -910,9 +913,8 @@ fn check_decision_transport(proof: &ViewQuorum, blocks: &Blocks) -> Result<()> {
 fn quorum(vote: &ViewVote, votes: &Votes, needed: usize) -> Option<ViewQuorum> {
     let signatures: BTreeMap<_, _> = votes
         .iter()
-        .filter_map(|(voter, (hash, signature))| {
-            (*hash == vote.candidate).then(|| (*voter, signature.clone()))
-        })
+        .filter(|(_, (hash, _))| *hash == vote.candidate)
+        .map(|(voter, (_, signature))| (*voter, signature.owned_signature()))
         .take(needed)
         .collect();
     (signatures.len() == needed).then(|| ViewQuorum {

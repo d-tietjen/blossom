@@ -219,10 +219,16 @@ impl SignatureTree {
         let key = blocks.hash();
         match self.0.entry(key) {
             std::collections::btree_map::Entry::Occupied(mut entry) => {
-                entry.get_mut().0.push((*signed_by, signature.clone()));
+                entry
+                    .get_mut()
+                    .0
+                    .push((*signed_by, signature.owned_signature()));
             }
             std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert((vec![(*signed_by, signature.clone())], blocks.clone()));
+                entry.insert((
+                    vec![(*signed_by, signature.owned_signature())],
+                    blocks.clone(),
+                ));
             }
         }
     }
@@ -279,7 +285,7 @@ impl SignatureTree {
 
             for (pub_key, signature) in signatures {
                 messages.push(blocks_hash.as_ref());
-                signatures_to_verify.push(signature.clone());
+                signatures_to_verify.push(signature.owned_signature());
                 public_keys.push(*pub_key);
             }
         }
@@ -414,7 +420,10 @@ impl BlossomBody for DispatchBody {
 impl Dispatch {
     pub fn try_accept_into_state(self, state: &mut LocalState) -> Result<()> {
         let sender = self.header.sender;
-        let identity = (self.header.signature.clone(), self.body.blocks_hash);
+        let identity = (
+            self.header.signature.owned_signature(),
+            self.body.blocks_hash,
+        );
         let quorum = state.get_mut_quorum(
             &self.header.last_epoch,
             self.header.nonce,
