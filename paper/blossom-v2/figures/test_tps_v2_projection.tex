@@ -1,0 +1,83 @@
+\begin{figure}[!t]
+    \centering
+    \begin{tikzpicture}
+      \begin{axis}[
+        xmode=log,
+        axis y line*=left,
+        axis x line*=bottom,
+        xlabel = Network Size ($n$),
+        ylabel= Throughput (TPS),
+        scaled y ticks=true,
+        width=0.96\linewidth,
+        height=0.22\textheight,
+        legend style={at={(0.5,1.22)}, anchor=south, legend columns=2, font=\tiny},
+      ]
+
+        \addplot[mark=x,color=black] coordinates{
+            (6,12757.65)
+            (36,28617)
+            (216,18145.04)
+            (1296,19524.42)
+          };
+        \addlegendentry{\texttt{1vCPU} v1}
+
+        \addplot[mark=x,color=blue,dashed] coordinates{
+            (6,12757.65)
+            (36,57234)
+            (216,27217.56)
+            (1296,26032.56)
+          };
+        \addlegendentry{\texttt{1vCPU} v2}
+
+        \addplot[mark=o,color=black] coordinates{
+            (6,19867.27)
+            (36,42655.01)
+            (216,32568.52)
+            (1296,37939.67)
+          };
+        \addlegendentry{\texttt{2vCPU} v1}
+
+        \addplot[mark=o,color=blue,dashed] coordinates{
+            (6,19867.27)
+            (36,85310.03)
+            (216,48852.78)
+            (1296,50586.23)
+          };
+        \addlegendentry{\texttt{2vCPU} v2}
+
+        \addplot[mark=square,color=black] coordinates{
+            (6,19958.24)
+            (36,61495.66)
+            (216,49938.60)
+            (1296,69754.93)
+          };
+        \addlegendentry{\texttt{4vCPU} v1}
+
+        \addplot[mark=square,color=blue,dashed] coordinates{
+            (6,19958.24)
+            (36,122991.31)
+            (216,74907.90)
+            (1296,93006.57)
+          };
+        \addlegendentry{\texttt{4vCPU} v2}
+
+        \addplot[mark=triangle,color=black] coordinates{
+            (6,21786.32)
+            (36,71270.53)
+            (216,70014.28)
+            (1296,124795.86)
+          };
+        \addlegendentry{\texttt{8vCPU} v1}
+
+        \addplot[mark=triangle,color=blue,dashed] coordinates{
+            (6,21786.32)
+            (36,142541.07)
+            (216,105021.42)
+            (1296,166394.48)
+          };
+        \addlegendentry{\texttt{8vCPU} v2}
+      \end{axis}
+    \end{tikzpicture}
+    \caption{Projected v2 throughput overlaid on the historical v1 throughput benchmark. The projection holds the observed transactions per epoch constant and scales throughput by the v2 finality projection in Figure \ref{fig:test_fin_v2_projection}.}
+    \label{fig:test_tps_v2_projection}
+\end{figure}

@@ -1,0 +1,84 @@
+\begin{figure}[!t]
+    \centering
+    \begin{tikzpicture}
+      \begin{axis}[
+        xmode=log,
+        ymode=log,
+        axis y line*=left,
+        axis x line*=bottom,
+        xlabel = Network Size ($n$),
+        ylabel= Transactions (Tx) per Epoch,
+        scaled y ticks=true,
+        width=0.96\linewidth,
+        height=0.22\textheight,
+        legend style={at={(0.5,1.22)}, anchor=south, legend columns=2, font=\tiny},
+      ]
+
+        \addplot[mark=x,color=black] coordinates{
+            (6,5919)
+            (36,32531)
+            (216,199719)
+            (1296,1155692)
+          };
+        \addlegendentry{\texttt{1vCPU} v1}
+
+        \addplot[mark=x,color=blue,dashed] coordinates{
+            (6,5919)
+            (36,32531)
+            (216,199719)
+            (1296,1155692)
+          };
+        \addlegendentry{\texttt{1vCPU} v2}
+
+        \addplot[mark=o,color=black] coordinates{
+            (6,5736)
+            (36,33493)
+            (216,177556)
+            (1296,1015081)
+          };
+        \addlegendentry{\texttt{2vCPU} v1}
+
+        \addplot[mark=o,color=blue,dashed] coordinates{
+            (6,5736)
+            (36,33493)
+            (216,177556)
+            (1296,1015081)
+          };
+        \addlegendentry{\texttt{2vCPU} v2}
+
+        \addplot[mark=square,color=black] coordinates{
+            (6,5830)
+            (36,33133)
+            (216,134270)
+            (1296,741752)
+          };
+        \addlegendentry{\texttt{4vCPU} v1}
+
+        \addplot[mark=square,color=blue,dashed] coordinates{
+            (6,5830)
+            (36,33133)
+            (216,134270)
+            (1296,741752)
+          };
+        \addlegendentry{\texttt{4vCPU} v2}
+
+        \addplot[mark=triangle,color=black] coordinates{
+            (6,5809)
+            (36,34574)
+            (216,126303)
+            (1296,767379)
+          };
+        \addlegendentry{\texttt{8vCPU} v1}
+
+        \addplot[mark=triangle,color=blue,dashed] coordinates{
+            (6,5809)
+            (36,34574)
+            (216,126303)
+            (1296,767379)
+          };
+        \addlegendentry{\texttt{8vCPU} v2}
+      \end{axis}
+    \end{tikzpicture}
+    \caption{Projected v2 transactions per epoch overlaid on the historical v1 transaction benchmark. V2 changes dissemination latency and repair exposure, not the per-node block cap, so this projection keeps the accepted transaction count per epoch unchanged; the TPS gain in Figure \ref{fig:test_tps_v2_projection} comes from lower finality.}
+    \label{fig:test_tx_v2_projection}
+\end{figure}

@@ -1,0 +1,8 @@
+scenario,nodes,epochs,trusted,latency_profile,fault_profile,delivered,dropped,fuzzed,spiked,repair_attempts,repair_successes,reconnect_attempts,reconnect_successes,accepted_blocks,denied_blocks,incorrectly_lost_local_blocks,final_correct_nodes,final_incorrect_nodes,final_dropped_nodes,final_unique_epoch_hashes,modeled_finality_ms,total_wire_mb
+trustless_clean,36,12,false,100ms_plus_20ms_jitter,clean,4320,0,0,0,0,0,0,0,15120,0,0,36,0,0,1,,
+trusted_clean,36,12,true,100ms_plus_20ms_jitter,clean,4320,0,0,0,0,0,0,0,15120,0,0,36,0,0,1,,
+trustless_faulted_reconnect,36,16,false,100ms_plus_50ms_jitter,drop_fuzz_spike_byzantine_reconnect,10662,45,16,56,4383,92,324,3,21610,63,0,36,0,0,1,,
+trustless_partition,36,16,false,100ms_plus_50ms_jitter,partition_drop_fuzz_spike_reconnect,33666,26220,29,167,55540,94,207,2,14172,31,0,36,0,0,1,,
+epoch_verified_even100,36,50,false,even_100ms,epoch_bench,,,,,,,,,,,36,0,0,1,1000,89.982
+epoch_trusted_even100,36,50,true,even_100ms,epoch_bench,,,,,,,,,,,36,0,0,1,200,88.630
+epoch_verified_random50_150,36,50,false,random_50_150ms,epoch_bench,,,,,,,,,,,36,0,0,1,1170,89.982

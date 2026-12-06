@@ -1,0 +1,61 @@
+\begin{figure*}[t]
+    \centering
+    \resizebox{0.94\textwidth}{!}{
+    \begin{tikzpicture}[
+        font=\scriptsize,
+        lane/.style={anchor=east, align=right, text=black!58},
+        stage/.style={draw=teal!50!black, fill=teal!8, rounded corners=2pt, minimum width=2.10cm, minimum height=0.72cm, align=center, text=teal!45!black},
+        prefill/.style={draw=gray!55, fill=gray!8, rounded corners=2pt, minimum width=2.10cm, minimum height=0.72cm, align=center, text=black!70},
+        final/.style={draw=blue!55!black, fill=blue!8, rounded corners=2pt, minimum width=2.10cm, minimum height=0.72cm, align=center, text=blue!55!black},
+        repair/.style={draw=orange!70!black, fill=orange!10, rounded corners=2pt, minimum width=2.45cm, minimum height=0.72cm, align=center, text=orange!55!black},
+        safety/.style={draw=red!65!black, fill=red!8, rounded corners=2pt, minimum width=2.45cm, minimum height=0.72cm, align=center, text=red!65!black},
+        arrow/.style={->, draw=gray!62, line width=0.6pt},
+        repairarrow/.style={->, draw=orange!65!black, line width=0.55pt},
+        safetyarrow/.style={->, draw=red!60!black, line width=0.55pt},
+        note/.style={anchor=west, align=left, text width=6.1cm, text=black!62}
+    ]
+        \node[lane] at (-0.70, 0.00) {normal\\path};
+        \node[lane] at (-0.70, -1.35) {liveness\\repair};
+        \node[lane] at (-0.70, -2.70) {safety\\filter};
+
+        \draw[gray!18, line width=0.45pt] (-0.45,-0.68) -- (14.85,-0.68);
+        \draw[gray!18, line width=0.45pt] (-0.45,-2.02) -- (14.85,-2.02);
+
+        \node[prefill] (prefill) at (0.65, 0.00) {quorum 0\\prefill dispatch};
+        \node[stage] (dispatch) at (3.25, 0.00) {verified\\dispatch};
+        \node[stage] (echo) at (5.85, 0.00) {echo\\observations};
+        \node[stage] (verify) at (8.45, 0.00) {verify\\evidence};
+        \node[stage] (proposal) at (11.05, 0.00) {proposal\\true/false};
+        \node[final] (commit) at (13.65, 0.00) {commit\\or no-commit};
+
+        \draw[arrow] (prefill) -- (dispatch);
+        \draw[arrow] (dispatch) -- (echo);
+        \draw[arrow] (echo) -- (verify);
+        \draw[arrow] (verify) -- (proposal);
+        \draw[arrow] (proposal) -- (commit);
+
+        \node[repair] (missing) at (5.85, -1.35) {missing or\\late evidence};
+        \node[repair] (repair) at (8.45, -1.35) {manifest repair\\or reconciliation};
+        \node[repair] (resume) at (11.05, -1.35) {continue if\\\(S(q)\) remains};
+
+        \draw[repairarrow] (echo.south) -- (missing.north);
+        \draw[repairarrow] (missing) -- (repair);
+        \draw[repairarrow] (repair) -- (resume);
+        \draw[repairarrow] (resume.north) -- (proposal.south);
+
+        \node[safety] (conflict) at (8.45, -2.70) {conflict, replay,\\or stale proof};
+        \node[safety] (exclude) at (11.05, -2.70) {exclude invalid\\signer/evidence};
+        \node[safety] (stall) at (13.65, -2.70) {no certificate:\\stall or remove};
+
+        \draw[safetyarrow] (verify.south) -- (conflict.north);
+        \draw[safetyarrow] (conflict) -- (exclude);
+        \draw[safetyarrow] (exclude) -- (stall);
+        \draw[safetyarrow] (stall.north) -- (commit.south);
+
+        \node[note] at (0.00, -3.58)
+            {Prefill moves bytes but does not certify them. The verified path only counts signed evidence from distinct current validators.};
+    \end{tikzpicture}
+    }
+    \caption{Verified quorum stage flow. V2 begins with quorum 0 prefill dispatch as a non-consensus availability step, then proceeds left-to-right through signed dispatch, echo, verification, proposal, and commit. Slow or offline members enter the liveness-repair lane and may be bypassed when the remaining validators still satisfy \(S(q)\). Byzantine, replayed, stale, or conflicting evidence enters the safety-filter lane and cannot certify a commit.}
+    \label{fig:verified_round_flow}
+\end{figure*}

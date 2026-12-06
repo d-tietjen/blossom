@@ -1,0 +1,155 @@
+\section{Lean Proof Sources}\label{appendix:lean-proofs}
+
+This appendix embeds the three Lean modules from the Blossom quorum audit,
+the confirmed-only signing reservation model, and the checked cargo-anneal
+specification, generated claim, and proof. Lean~4.28.0-rc1 checked the three
+quorum-audit modules on Adam. The reported key theorem dependencies use
+\texttt{propext} and \texttt{Quot.sound} where needed. The table records the
+SHA-256 digests of the exact standalone Lean source files.
+
+\begingroup\scriptsize\ttfamily
+\begin{tabular}{@{}ll@{}}
+QuorumStructure.lean & c86ca7b4000d2a4ca3a2f40b36e01946429de012ba61a50e7b3acbd4d358c0c0 \\
+ConsensusSafety.lean & c1e13b1ca8134f9955fdcc9fb938cbf792d4a05fe081e030fcdd1607a5102696 \\
+TopologyRoundSafety.lean & f7540dbeb8aa68251793cb93134e1e549f71e93cf348b2934e382e14e42e2aeb \\
+ArchiveSigningReservation.lean & f9b837e9f04afe2fcf699db56980081dd7d5bbd5b70326213b5b62ea927061b5
+\end{tabular}
+\endgroup
+
+\paragraph{Scope and refinement.}
+\path{QuorumStructure.lean} proves honest overlap for the generic
+\(n-\lfloor n/3\rfloor\) threshold and the pinned strict verified-view
+threshold, plus bounded rank-selection facts. \path{ConsensusSafety.lean}
+models the opt-in, single-topology-round verified-view profile across arbitrary
+recovery views. Its durable journal models the authorized vote and report
+history; the proof assumes one fixed epoch target and parent committee,
+authenticated statements, and a static bounded Byzantine set.
+\path{TopologyRoundSafety.lean} instead models any positive number of topology
+rounds. It permits intermediate-round candidates to disagree and proves that
+two global final-round certificates for one target have the same digest, using
+durable final-vote uniqueness and honest quorum overlap. Recovery views and
+topology rounds are different dimensions; neither module establishes the
+other's runtime behavior. In both cases, correspondence to Rust admission,
+optional durable-log configuration, filesystem semantics, signature checks,
+candidate validity, intermediate availability, and liveness is an unchecked
+refinement obligation.
+
+% Keep the paper's pdfLaTeX build: map every non-ASCII glyph in the exact
+% UTF-8 Lean inputs, while listings reads the source files without rewriting.
+\lstdefinestyle{blossom-lean}{
+    basicstyle=\ttfamily\scriptsize,
+    columns=fullflexible,
+    keepspaces=true,
+    breaklines=true,
+    showstringspaces=false,
+    numbers=left,
+    numberstyle=\tiny,
+    numbersep=5pt,
+    xleftmargin=1.5em,
+    literate=
+        {∀}{{$\forall$}}1
+        {∃}{{$\exists$}}1
+        {∈}{{$\in$}}1
+        {→}{{$\to$}}1
+        {←}{{$\leftarrow$}}1
+        {≤}{{$\le$}}1
+        {≠}{{$\ne$}}1
+        {∧}{{$\land$}}1
+        {∨}{{$\lor$}}1
+        {¬}{{$\neg$}}1
+        {⟨}{{$\langle$}}1
+        {⟩}{{$\rangle$}}1
+        {·}{{$\cdot$}}1
+        {▸}{{$\triangleright$}}1
+        {×}{{$\times$}}1
+        {₁}{{$_1$}}1
+        {₂}{{$_2$}}1
+}
+
+\newcommand{\LeanSourceFile}[1]{\lstinputlisting[style=blossom-lean]{#1}}
+
+\subsection{Quorum arithmetic and rank selection}
+\LeanSourceFile{appendix/lean/QuorumStructure.lean}
+
+\subsection{Verified-view safety across recovery views}
+\LeanSourceFile{appendix/lean/ConsensusSafety.lean}
+
+\subsection{Global finality across topology rounds}
+\LeanSourceFile{appendix/lean/TopologyRoundSafety.lean}
+
+\subsection{Durable signing reservations for background archiving}
+\label{appendix:archive-signing-reservation}
+
+\path{ArchiveSigningReservation.lean} models the confirmed-only signing fence
+for one signer identity in Blossom's background verified-epoch archive at
+commit \texttt{c9ddbb2a49bcefcfe0d8c9315f15aedb1139d276}. It bounds each
+authorized nonce by the durable marker and the marker by the durable archive
+watermark plus the reservation window. The renewal transition assumes marker
+persistence before publishing the cap. A failed write or a withheld renewal
+keeps the previous process cap. Monotonic archive progress preserves the bound.
+Recovery authorizes only nonces strictly above the recovered marker cap, so
+it excludes prior live authorizations when the marker cannot roll back.
+
+The model assumes checked nonce arithmetic, a fixed signing identity, a
+monotonic durable archive watermark, and loss of volatile state on crash.
+The recovered marker and certified archive retain their prior contents or
+later durable progress. Runtime correspondence, certificate verification,
+filesystem atomicity, and liveness remain separate obligations. The model
+includes a case where all six restarting signers remain fenced pending a
+certified continuation.
+
+\LeanSourceFile{appendix/lean/ArchiveSigningReservation.lean}
+
+\subsection{Captured Rust threshold proof with cargo-anneal}
+
+The separate cargo-anneal result checks the extracted, unmodified
+\path{src/algorithm.rs::supermajority_count} from Blossom commit
+\texttt{1024ceb27150da0a39613295ae35372266608816} for every x86-64
+\texttt{usize} input. The checked result establishes a fault-free terminating
+return of \(n-\lfloor n/3\rfloor\) for that selected body under Anneal's
+experimental pointer-free MIR semantics. Its official checker replayed 2,046
+Lean declarations with zero \texttt{sorry}; the recorded axiom set is
+\texttt{[propext]}. The scoped receipt explicitly identifies one verified body
+of three required crate bodies. The Byzantine-bound and strict verified-view
+helpers, the source-to-deployed-binary correspondence, and complete
+review-surface reporting remain outside that receipt. The proof depends on a
+faithful pinned compiler capture, the experimental MIR semantics, Lean's
+kernel and admitted foundation, and an intact verification environment.
+
+The selected Rust body is:
+\begin{verbatim}
+pub fn supermajority_count(total: usize) -> usize {
+    total - (total / 3)
+}
+\end{verbatim}
+The pinned \path{src/algorithm.rs} SHA-256 is:
+
+\noindent{\scriptsize\ttfamily 7b5af0889c152b1164fc609a38d6f4c9d5e66c72e09d8c8b3fdd08fc4dd6c866}\par
+
+The official capture digest is:
+
+\noindent{\scriptsize\ttfamily f6877d8d1661a83fc0cd0b068a312d929bfb76a775a255333e977daca83ac4a7}\par
+
+The following files contain the exact specification, generated claim, and
+proof checked against the captured MIR. The generated \path{Captured.lean}
+program is omitted from print to keep the appendix readable; its SHA-256 is
+\texttt{a38880ebc7390e708b1c73cc9b52c5e066a6915ef0f652060dd28dc457e1062d}.
+The official receipt SHA-256 is
+\texttt{2c40d2c3a2384c06c14a9c428444f89ff96f2b2d69de0a0eb937c2cb73647047}.
+
+\begingroup\scriptsize\ttfamily
+\begin{tabular}{@{}ll@{}}
+AnnealSpec.lean & 8ffbece27539eb6dd164a9886a72b6e9eedcb903cf00c73e7875478f0d24dea2 \\
+AnnealExpected.lean & 2972c989ec97a74d311842dac00dcf41dd9204e9535783c9d94d81cfd4ce52ee \\
+AnnealProof.lean & 71183c4955823607e5617c843079a6ad698e48a3ee9987208d458d9f751fa216
+\end{tabular}
+\endgroup
+
+\subsubsection{Specification}
+\LeanSourceFile{appendix/lean/AnnealSpec.lean}
+
+\subsubsection{Expected claim}
+\LeanSourceFile{appendix/lean/AnnealExpected.lean}
+
+\subsubsection{Proof}
+\LeanSourceFile{appendix/lean/AnnealProof.lean}

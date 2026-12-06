@@ -1,0 +1,376 @@
+\section{Proof Obligations and Code Invariants}\label{proofs:v2}
+
+The protocol statements above are useful only if they can be traced to the
+same code paths that validators execute. This section records the proof
+obligations used by the v2 implementation. The claims are intentionally scoped:
+they prove deterministic agreement, threshold safety, bounded availability, and
+feature compatibility under the stated assumptions, while the benchmark section
+measures the cost of exercising those guarantees.
+
+Let \(V_e\) be the current validator set for epoch \(e\), let \(n=|V_e|\), and
+let \(q\) be the quorum size. The implementation fixes \(q=6\) in
+\path{src/algorithm.rs} for the current production profile. Let
+\(\pi_e\) be the canonical validator ordering after optional epoch-seeded
+shuffle, and let \(Q_i(r)\) be the quorum returned for validator \(i\) in
+round \(r\).
+
+\subsection{Quorum Schedule Agreement}
+
+The quorum scheduler is implemented by \path{select_quorums},
+\path{select_quorums_from_index_tree}, \path{deterministic_shuffle}, and
+\path{algorithm} in \path{src/algorithm.rs}. For fixed inputs
+\((V_e,i,h_e,s)\), where \(h_e\) is the epoch seed and \(s\) is the shuffle
+flag, every honest node computes the same ordered index vector:
+\[
+    \pi_e =
+    \begin{cases}
+        \mathrm{sort}(V_e), & s=0,\\
+        \mathrm{shuffle}_{h_e}(\mathrm{sort}(V_e)), & s=1.
+    \end{cases}
+\]
+All later quorum arithmetic uses only \(\pi_e\), \(q\), \(n\), and the local
+index of \(i\). Therefore the mapping \(i,r \mapsto Q_i(r)\) is a pure
+function of public epoch inputs. Two honest validators that share the same
+validator set and epoch seed cannot compute different quorums for the same
+member and round unless they disagree on one of those public inputs.
+
+For ideal tensor sizes \(n=q^D\), a node index can be written as
+\[
+    a_i=\sum_{j=0}^{D-1} a_{i,j} q^j,\qquad a_{i,j}\in[0,q-1].
+\]
+Round \(r\) varies coordinate \(a_{i,r}\) while holding the remaining
+coordinates fixed:
+\[
+    Q_i(r)=
+    \left\{
+        \sum_{j\ne r} a_{i,j}q^j + c q^r
+        \mid c\in[0,q-1]
+    \right\}.
+\]
+Thus \(i\in Q_i(r)\) by choosing \(c=a_{i,r}\), and if \(j\in Q_i(r)\), then
+\(Q_j(r)=Q_i(r)\). The implementation's non-ideal path preserves the same
+deterministic common-view property by mapping overflow validators into a
+deterministic schedule, appending overflow candidates, then sorting and
+deduplicating the result. The executable witnesses are
+\path{quorum_selection_is_deterministic_and_self_consistent_across_sizes} and
+\path{quorum_members_agree_on_their_round_group}.
+
+\subsection{Supermajority Safety}
+
+Throughout this paper, \(n\) denotes the active validator count
+\(|V_e|\). Threshold arguments sometimes apply to the whole validator set and
+sometimes to a quorum-local domain. Quorum-local arguments use \(q\) for the
+configured quorum size and \(q_Q=|Q|\) for the realized size of quorum \(Q\).
+For the generic intersection proof, let \(C\subseteq V_e\) be the current
+threshold domain. The verified path accepts a proof over that domain only when
+distinct current validators reach
+\[
+    S(|C|)=|C|-\left\lfloor\frac{|C|}{3}\right\rfloor .
+\]
+The maximum Byzantine population covered by the honest-overlap proof is
+\[
+    F(|C|)=\left\lfloor\frac{|C|-1}{3}\right\rfloor .
+\]
+For any two accepted vote sets \(A,B\subseteq C\) with
+\(|A|\ge S(|C|)\) and \(|B|\ge S(|C|)\), inclusion-exclusion gives
+\[
+    |A\cap B|\ge |A|+|B|-|C| \ge 2S(|C|)-|C| .
+\]
+Writing \(|C|=3k\), \(3k+1\), or \(3k+2\) gives:
+\[
+\begin{array}{c|c|c|c}
+|C| & S(|C|) & 2S(|C|)-|C| & F(|C|)\\
+\hline
+3k & 2k & k & k-1\\
+3k+1 & 2k+1 & k+1 & k\\
+3k+2 & 2k+2 & k+2 & k
+\end{array}
+\]
+In all cases \(2S(|C|)-|C|>F(|C|)\). Therefore two conflicting accepted
+supermajorities must share at least one honest validator whenever the Byzantine
+population is at most \(F(|C|)\). For the implemented six-member quorum
+\(q=6\),
+\[
+    S(6)=4,\qquad F(6)=1,\qquad |A\cap B|\ge 2 .
+\]
+This is why the paper distinguishes slow-node tolerance from Byzantine safety:
+\(\lfloor q/3\rfloor\) validators in the quorum can be absent
+without stopping liveness, but the honest-overlap safety proof for \(q=6\)
+admits one Byzantine equivocator.
+The corresponding code surfaces are \path{supermajority_count},
+\path{byzantine_fault_bound}, \path{max_liveness_omissions},
+\path{min_supermajority_intersection}, and
+\path{supermajority_has_honest_overlap}. The same boundary is checked by unit
+tests and by the bounded Kani harness in \path{src/algorithm.rs}.
+
+\subsection{Distinct Identity and Admission Evidence}
+
+Thresholds are meaningful only if votes are counted by identity. Blossom
+therefore counts the set
+\[
+    E^\star = E \cap V_e
+\]
+after duplicate removal. In this whole-validator case the threshold domain is
+\(V_e\), so \(|C|=n\), and the proof accepts only when
+\(|E^\star|\ge S(|V_e|)\). The
+helpers \path{distinct_current_validator_count} and
+\path{has_distinct_supermajority} implement exactly this set operation, while
+\path{has_supermajority} rejects counts larger than \(n\). A duplicated vote,
+an outsider vote, or a vote replayed under the same validator key cannot
+increase \(|E^\star|\).
+
+The register matrix in \path{src/register.rs} adds a second admission
+constraint for quorum-local message flow. Let \(Q_{\mathrm{reg}}\) be the
+register matrix quorum and let \(q_{\mathrm{reg}}=|Q_{\mathrm{reg}}|\). A node
+status can become \path{NodePassed} only when both the row and column axes
+reach \(S(q_{\mathrm{reg}})\), and an actual dispatch has been observed on that
+axis:
+\[
+\begin{aligned}
+    \mathrm{pass}(v) =
+    &\ \mathrm{row}_v\ge S(q_{\mathrm{reg}})\\
+    &\land\ \mathrm{column}_v\ge S(q_{\mathrm{reg}})\\
+    &\land\ \mathrm{dispatchSeen}_v .
+\end{aligned}
+\]
+Unknown senders and receivers are ignored before they can mutate the matrix.
+Consequently echo-only evidence can make a node pending, but it cannot pass a
+node that never supplied a dispatch. Public node registration and reconnection
+inherit the same rule: a candidate is staged as block evidence first, and the
+validator set changes only after current validators commit a supermajority of
+that evidence. For reconnects, the runtime adds a pre-staging gate:
+\texttt{ReconnectVote} records must be signed by distinct current validators
+and must bind the candidate key, admission hash, catch-up epoch hash, and
+catch-up nonce. Duplicate votes, outsider votes, stale checkpoints, and
+identity-shifted evidence are rejected before they can satisfy the admission
+threshold.
+
+Future-round and recovery messages follow the same admission rule. A
+future-round message may be buffered, but it does not advance local state until
+the round is current or until a signed \texttt{RoundSkipCertificate} validates
+against the current epoch, nonce, source round, target round, and
+\texttt{DataDisseminationManifest} hash. The manifest must prove that every
+carried block has the configured replica threshold among current validators.
+Thus a certificate can move the runtime's attention to a later round, but it
+cannot certify private round-zero data, unauthenticated block bytes, or a
+manifest that lacks Byzantine-safe availability evidence. Reconciliation
+messages are similarly non-canonical until a rebuilt block-set hash is backed
+by distinct current-validator evidence and then consumed by the normal
+verification/proposal/commit finality path.
+
+\subsection{Prefill Dispatch Availability}
+
+The v2 prefill model is implemented in \path{src/subset_gossip.rs}. Let
+\[
+    D(n,q)=\max(1,\lceil \log_q n\rceil)
+\]
+be the tensor depth used by the prefill topology, and let \(\rho\) be the
+route width per future frontier. The prefill fanout is
+\[
+    P_\rho(n,q)=
+    \min\left(n-1,\ \rho D(n,q)(q-1)\right).
+\]
+Each tensor dimension contributes \(q-1\) remote contacts because the source
+node appears in every coordinate-line quorum and is counted only once. For
+\(\rho=1\), the local block therefore has
+\[
+    1+D(n,q)(q-1)
+\]
+holders including the source node. For larger \(\rho\), the planner selects
+\(\rho\) deterministic holders for each branch-equivalent contact class. Thus a
+source block has one owner plus a deterministic holder set covering the future
+contacts it will meet. The construction is a push path, not a fallback pull
+path.
+
+If a branch can contain at most \(\phi\) full-payload withholders and
+\(\rho=\phi+1\), then each future frontier contains at least one non-withholding
+holder under that branch assumption. The availability proof is simple:
+with \(\phi+1\) holders and at most \(\phi\) withholders, pigeonhole leaves at
+least one holder able to push or prove the block. Prefill dispatch does not
+certify final state by itself; it only makes the owner block available before
+the verified path skips the legacy first data-spreading round. Later consensus,
+manifest checks, and reconciliation still certify the accepted epoch state.
+
+The non-consensus nature of quorum 0 is therefore a safety boundary rather than
+a shortcut around consensus. For source \(u\), receiver \(v\), epoch \(e\), and
+nonce \(\eta\), a prefill delivery is modeled as
+\[
+    p_{u\rightarrow v}=(e,\eta,u,v,H(B_u),B_u).
+\]
+The receiver may store \(p_{u\rightarrow v}\) only when
+\[
+\begin{aligned}
+    \mathrm{store}(p_{u\rightarrow v})\Rightarrow\quad
+    &u,v\in V_e,\\
+    &v\in R_e(u),\\
+    &H(B_u)=h_u ,
+\end{aligned}
+\]
+where \(h_u\) is the block commitment signed by \(u\).
+This predicate is intentionally weaker than commit acceptance. It is a
+candidate-store rule, not a state-transition rule. A block can enter the
+canonical epoch set only after the later verified transcript satisfies the
+ordinary supermajority predicate over distinct current validators, or after a
+reconciliation certificate satisfies the same admission threshold for its
+manifest.
+
+Consider the attack cases. A Byzantine prefill sender can equivocate by sending
+different \(B_u\) values to different recipients. If a verifier observes two
+distinct candidates for the same source, those candidates are keyed by the tuple
+\((e,\eta,u)\), not merely by block hash. The local canonical verifier rule is:
+\[
+\begin{aligned}
+    \mathrm{canon}(B_u) \Rightarrow
+    &\ H(B_u)=h_u,\\
+    &\ B_u.\mathrm{validator}=u,\\
+    &\ \nexists B'_u:\ H(B'_u)\ne H(B_u)
+        \land B'_u.\mathrm{validator}=u .
+\end{aligned}
+\]
+Thus if a node observes validator \(u\) producing two distinct valid block
+hashes for the same epoch and nonce, \(u\) is marked as equivocating in that
+quorum state and all of \(u\)'s observed candidate blocks are removed from the
+canonical verified set before proposal or commit can certify them.
+
+If the equivocation is split so that each honest verifier initially sees only
+one candidate, the block-set hash still enters the ordinary verification
+threshold. A \(3\)-\(3\) split in a six-member quorum has no accepted
+verification hash because \(S(6)=4\). A \(4\)-\(2\) split can certify only the
+majority hash. Two conflicting block-set hashes cannot both certify under the
+Byzantine bound proved above, because two accepted verification sets must share
+an honest signer, and honest signers do not sign two different block-set hashes
+for the same \((e,\eta,r)\). The attack can make the malicious validator lose
+its own block, split progress until reconciliation, or produce later
+equivocation evidence for removal, but it cannot introduce two canonical blocks
+for one validator into the same local canonical set and cannot fork honest
+state.
+
+A replayed prefill from epoch \(e'\ne e\) or nonce \(\eta'\ne\eta\) fails the
+epoch/nonce binding before it can update the expected holder map. An outsider
+or Sybil key fails membership in \(V_e\), and duplicate messages from the same
+validator count once because later certificates are sets of validator
+identities rather than message counts. A withholding sender can harm liveness or
+force repair, but it cannot certify a different block without crossing the same
+honest-overlap threshold proved above. These cases are covered by executable
+witnesses in \path{src/subset_gossip.rs}, \path{src/state.rs}, and
+\path{src/runtime.rs}, including stale epoch replay rejection, equivocated
+payload commitment rejection, branch-withholder survivability, and canonical
+exclusion of same-validator block equivocation.
+
+\subsection{Propagation Policy Admissibility}
+
+The optimized propagation crate is deliberately a policy layer rather than a
+consensus layer. Let \(\sigma\) be the selected propagation strategy and let
+\(H_b\) be the advertised holder set for block \(b\). A direct full-block push
+is admissible in both trusted and trustless modes because acceptance still
+depends on the receiver's ordinary block, transcript, and proof validation.
+The strategy can waste bandwidth, but it cannot make an invalid block valid.
+
+Inventory-based propagation has an additional proof obligation. A trustless
+node may request missing bytes from \(H_b\) only when the manifest is
+authenticated and the live-holder condition survives the configured Byzantine
+withholding bound. If \(\Phi_b\subseteq H_b\) is the set of holders that may
+withhold the full payload, the policy requires
+\[
+    |H_b\setminus \Phi_b|\ge 1 .
+\]
+For the explicit branch-withholding model this is enforced by choosing
+holder redundancy larger than the configured withholding count. The
+implementation also rejects hash-only manifests in trustless mode and rejects
+single-holder pull plans when that holder is not authenticated by a signed or
+quorum-certified manifest. Therefore bandwidth optimizations can reduce
+duplicate transfer, but they cannot reduce the validator threshold, bypass
+message signatures, or substitute an unauthenticated pull for a verified
+consensus proof.
+
+\subsection{Round-Skip and Reconciliation}
+
+Round skipping is safe only when the skipped data boundary is explicit. A
+\path{RoundSkipVote} signs the tuple
+\[
+    \begin{aligned}
+    \mathrm{msg}_{\mathrm{skip}} = (&\mathrm{voter}, \mathrm{lastEpoch}, \mathrm{nonce},\\
+      &\mathrm{fromRound}, \mathrm{toRound}, \mathrm{manifestHash}).
+    \end{aligned}
+\]
+A \path{RoundSkipCertificate} accepts only distinct current-validator votes
+that match that tuple, verify under the voter key, advance to a future round,
+and reach \(S(|V_e|)\), because the round-skip certificate domain is the current
+validator set \(V_e\). Stale epoch evidence and replayed nonces therefore fail
+before they can affect advancement.
+
+The manifest binds the data decision. Its validation requires that sources and
+replica holders are current validators, that carried and dropped sets are
+disjoint, that replica evidence is present only for carried blocks, and that
+each carried block reaches the required replica threshold. Let \(r_b\) be the
+number of eligible replica holders for block \(b\). For ordinary repair,
+\[
+    r_b\ge 1 .
+\]
+For a Byzantine-safe replica assumption with bound \(F\), the code requires
+\[
+    r_b\ge F+1 ,
+\]
+so not every listed holder can be Byzantine. If first fanout has not completed
+and a local block has no carried replica, the helper must either drop that
+local block from the assisted future branch or serve the data before assisting.
+After first fanout, the block is carried by manifest evidence rather than
+dropped by default.
+
+The runtime transition from prefill to the first verified round is not a
+finality transition. It only advances local scheduler attention so messages for
+the first verified tensor dimension are no longer buffered as future-round
+traffic. Canonical state still changes only after the verified dispatch,
+verification, proposal, and commit gates accept the same block set.
+
+For reconciliation, \path{ReconcileCommit} is accepted only if the local node
+already holds a verified rebuilt block set whose hash equals the signed
+commit body and at least \(S(|V_e|)\) distinct current validators sign that
+hash. A minority cannot use reconciliation to introduce unverified bytes,
+because the commit proof is checked against local verified availability before
+\path{advance_epoch} is called.
+
+\subsection{Fair Block Ordering and Feature Compatibility}
+
+Fair ordering is enabled by the \path{fair-block-ordering} feature and encoded
+in the protocol profile as \path{sha256+fair-block-ordering}. Let
+\(\mathcal{B}\) be the accepted block map and let
+\[
+    N_{\mathrm{tx}}(\mathcal{B})=\sum_{b\in \mathcal{B}} |\mathrm{txs}(b)|
+\]
+be the accepted transaction population. The implementation derives an
+epoch-local seed by hashing a domain separator, \(N_{\mathrm{tx}}(\mathcal{B})\), the block count, and
+the accepted block transcript with byte positions reduced modulo
+\(\max(N_{\mathrm{tx}}(\mathcal{B}),1)\). Each block then receives an ordering key
+\[
+    \begin{aligned}
+    K_b =
+    H(&\mathrm{domain}, \mathrm{seed}, N_{\mathrm{tx}}(\mathcal{B}), h_b, H(b),\\
+      &\mathrm{validator}(b), |\mathrm{txs}(b)|).
+    \end{aligned}
+\]
+Sorting by \(K_b\), with the raw block hash as a deterministic tie breaker,
+produces a total order for all honest nodes that accepted the same block map
+and feature profile. The feature registry in \path{src/hash.rs} rejects
+reserved feature identifiers, duplicate codes, unknown active codes, and
+unsorted profiles. Mixed raw-order and fair-order fleets therefore disagree at
+the protocol hash namespace rather than silently building different epoch
+trees.
+
+This proof does not claim economic impossibility of every ordering attack. It
+proves the narrower consensus property: after the accepted block set is fixed,
+all compatible honest validators compute the same fair order, and a trader
+cannot choose final placement merely by grinding for a lower raw block hash.
+
+\subsection{Guarantee Boundary}
+
+The proofs above assume authenticated messages, deterministic serialization,
+the same current-validator set, the same epoch seed, and at most
+\(F(q_Q)\) Byzantine validators inside a verified quorum \(Q\), where
+\(q_Q=|Q|\), for the honest-overlap argument.
+They do not protect an application that inserts nondeterministic state into a
+block body, a deployment that mixes incompatible feature profiles, or a network
+whose Byzantine population exceeds the stated threshold. They also separate
+proof from measurement: finality latency, throughput, and bandwidth are not
+derived from the safety proof, but from the benchmark matrix and the observed
+supermajority order statistic used by the simulators.
