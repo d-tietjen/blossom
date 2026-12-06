@@ -10,7 +10,8 @@ Current release: `2.0.0`.
 Minimum supported Rust version: `1.93`. This applies to the full workspace,
 including the HA adapter and benchmark bridge.
 
-Whitepaper: [Blossom Consensus Protocol v2](Blossom-Consensus-Protocol-v2-Whitepaper.pdf).
+The [Blossom Consensus Protocol v2 whitepaper](paper/blossom-v2/main_v2.tex)
+includes the Lean appendix. [Source and verification guide](paper/blossom-v2/README.md)
 
 ## What Is Included
 

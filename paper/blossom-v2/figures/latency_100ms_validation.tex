@@ -1,0 +1,69 @@
+\begin{figure*}[!t]
+    \centering
+    \begin{tikzpicture}
+      \begin{axis}[
+        ybar,
+        bar width=9pt,
+        width=0.42\textwidth,
+        height=0.24\textheight,
+        ymin=0,
+        ymax=1250,
+        ylabel={Modeled Finality (ms)},
+        symbolic x coords={Trusted,Trustless,Trustless Random},
+        xtick=data,
+        x tick label style={font=\scriptsize, align=center},
+        nodes near coords,
+        nodes near coords style={font=\scriptsize},
+        axis lines*=left,
+        grid=major,
+        grid style={gray!18},
+      ]
+        \addplot[fill=black!45, draw=black!65] coordinates {
+          (Trusted,200)
+          (Trustless,1000)
+          (Trustless Random,1170)
+        };
+      \end{axis}
+
+      \begin{axis}[
+        xshift=0.50\textwidth,
+        ybar,
+        ymode=log,
+        log basis y=10,
+        bar width=8pt,
+        width=0.42\textwidth,
+        height=0.24\textheight,
+        ymin=1,
+        ymax=100000,
+        ylabel={Events},
+        ytick={1,10,100,1000,10000,100000},
+        yticklabels={\(1\),\(10\),\(10^2\),\(10^3\),\(10^4\),\(10^5\)},
+        symbolic x coords={Dropped,Fuzzed,Spiked,Repair,Reconnect},
+        xtick=data,
+        x tick label style={font=\scriptsize, rotate=25, anchor=east},
+        legend style={at={(0.5,1.08)}, anchor=south, legend columns=2, font=\scriptsize, draw=none},
+        axis lines*=left,
+        grid=major,
+        grid style={gray!18},
+      ]
+        \addplot[fill=black!25, draw=black!55] coordinates {
+          (Dropped,45)
+          (Fuzzed,16)
+          (Spiked,56)
+          (Repair,92)
+          (Reconnect,3)
+        };
+        \addlegendentry{faulted reconnect}
+        \addplot[fill=black!60, draw=black!80] coordinates {
+          (Dropped,26220)
+          (Fuzzed,29)
+          (Spiked,167)
+          (Repair,94)
+          (Reconnect,2)
+        };
+        \addlegendentry{partition}
+      \end{axis}
+    \end{tikzpicture}
+    \caption{Validation under a 36-node, 100 ms latency profile. The left panel shows the modeled finality cost for trusted and trustless v2 epoch runs: trusted mode pays one modeled dispatch stage, while trustless mode pays the verified proof-bearing stages after prefill. The right panel summarizes the fault-pressure scenarios on a log scale. Both faulted runs still ended with 36 correct nodes, zero incorrectly lost local blocks, and one final epoch hash.}
+    \label{fig:latency_100ms_validation}
+\end{figure*}

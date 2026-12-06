@@ -1,0 +1,77 @@
+\documentclass{apa7}
+\usepackage{graphicx,appendix,amsmath,amsfonts,pagenote,hyperref,tabularx,changepage}
+\usepackage{listings}
+\usepackage[symbol]{footmisc}
+\usepackage{anyfontsize}
+\graphicspath{{images}}
+
+% hyperref styles
+\hypersetup{
+    colorlinks=true,
+    linkcolor = blue,
+    filecolor=magenta,
+    urlcolor=cyan,
+    pdfpagemode=FullScreen,
+    citecolor=purple,
+    pdfauthor={Devon Tietjen @d-tietjen},
+    }
+
+% graphing styles
+\usepackage{tikz}
+\usepackage{pgfplots}
+\pgfplotsset{width=5.5cm,compat=1.12}
+\usepgfplotslibrary{fillbetween}
+
+\setcounter{secnumdepth}{3}
+
+\chead{\fontsize{10}{12} \selectfont \textit{Blossom Consensus Protocol v2.0.0-pre-release}}
+
+\cfoot{\fontsize{8}{10} \selectfont \textcolor{gray}{\textit{Code released under the MIT License.}}}
+
+\title{Blossom Consensus Protocol
+
+\small\textit{v}2.0.0-pre-release}
+\shorttitle{Blossom v2}
+
+\authorsnames{\href{https://github.com/d-tietjen}{Devon Tietjen @d-tietjen}}
+\authorsaffiliations{}
+\abstract{}
+
+\begin{document}
+
+\twocolumn[
+\begin{@twocolumnfalse}
+\begin{center}
+    {\LARGE\bfseries Blossom Consensus Protocol\par}
+    \vspace{0.2em}
+    {\large\textit{v}2.0.0-pre-release\par}
+    \vspace{0.8em}
+    {\large\href{https://github.com/d-tietjen}{Devon Tietjen @d-tietjen}\par}
+    \vspace{1.25em}
+\end{center}
+\end{@twocolumnfalse}
+]
+\tableofcontents
+\input{sections/abstract}
+\input{sections/introduction}
+\input{sections/version_boundary}
+\input{sections/terminology}
+\input{sections/related}
+\input{sections/assumptions}
+\input{sections/protocol}
+\input{sections/implementation_v2}
+\input{sections/proofs_v2}
+\input{sections/projections_v2}
+\input{sections/benchmarks}
+\input{sections/additions}
+\input{sections/conclusion}
+\clearpage
+\input{sections/notation_glossary}
+
+\onecolumn
+\bibliographystyle{acm}
+\bibliography{ref}
+\clearpage
+\appendix
+\input{sections/lean_proofs_appendix}
+\end{document}

@@ -1,0 +1,392 @@
+\section{Implementation Alignment}\label{impl:v2}
+
+This v2.0.0 pre-release is intended to align the paper model with the protocol that is
+now implemented in the repository. The original protocol description remains a
+historical conceptual source, while this section is normative for current v2
+claims where the two diverge. In particular, the thresholds, prefill-dispatch
+fanout, fair ordering, and reconciliation language below supersede older text
+that described the pre-2025 two-recursion model. The version boundary in
+\S\ref{version:boundary} defines this section as the current v2 protocol
+claim, with separate trusted and trustless deployment boundaries, not merely an
+optimization appendix.
+
+\subsection{Implemented Quorum Parameters}
+
+The current protocol implementation defines a fixed quorum size of six in
+\path{src/algorithm.rs}. The same module defines the implemented
+supermajority threshold for a quorum of size \(q\):
+\[
+S(q)=q-\left\lfloor \frac{q}{3}\right\rfloor .
+\]
+For a six-member quorum this gives \(S(6)=4\). The verified path's Byzantine
+safety proof uses
+\[
+F(q)=\left\lfloor \frac{q-1}{3}\right\rfloor
+\]
+as the maximum Byzantine population that can be tolerated inside that quorum
+while guaranteeing honest overlap between two accepted supermajority proofs.
+Therefore a six-member quorum can make liveness progress without two slow or
+absent members, but the honest-overlap safety proof admits one Byzantine signer
+in that six-member quorum. This distinction is important: slow-node tolerance
+and Byzantine equivocator tolerance are related, but not identical. Later
+proofs write \(S(|C|)\) and \(F(|C|)\) only when the threshold domain \(C\) is
+not necessarily a single quorum.
+
+The implemented quorum schedule is deterministic. Nodes are sorted by public
+key, optionally shuffled from the epoch seed, and then assigned into a
+\(q\)-ary tensor coordinate system. For active validator count \(n\) and
+quorum size \(q\), the schedule dimension is
+\[
+D(n,q)=\max \left(1,\left\lceil \log_q(n)\right\rceil\right).
+\]
+The ideal tensor capacity is \(q^{D(n,q)}\). Non-ideal network sizes are mapped
+into the same deterministic schedule, with overflow validators appended into
+existing quorums according to the public ordering. This preserves a common
+quorum view across honest validators while allowing the implementation to run
+when \(n\) is not exactly a power of \(q\).
+
+Conceptually, a validator occupies a coordinate
+\[
+    a_i=(a_{i,0},a_{i,1},\ldots,a_{i,D-1}) \in [q]^D .
+\]
+Each consensus layer moves across one tensor dimension. The local quorum for a
+layer consists of validators that share the node's other coordinates and vary
+along the active dimension. Earlier protocol descriptions used this schedule directly:
+for \(n=36\) and \(q=6\), the network formed a \(6 \times 6\) tensor and ran a
+row-like round followed by a column-like round. If the first data-spreading
+round failed, however, a correct local block could remain trapped at the leaf
+of the tree and be lost from that branch.
+
+The 2025--2026 v2 propagation model therefore adds deterministic
+\emph{prefill dispatch}. Before verified consensus begins, each node sends its
+local block to the future contacts that will carry that block through the
+remaining tensor layers. This path is implemented and benchmarked in
+\path{src/subset_gossip.rs}; the deployable node runtime exposes the same
+contact selection through \path{src/algorithm.rs} and
+\path{src/runtime.rs}. When the opt-in TCP consensus driver is enabled for a
+multi-round topology, it emits the local prefill dispatch once, records that
+local availability evidence, and starts the verified stage schedule at the
+remaining tensor rounds. In the default unique coordinate-line profile, the
+remote prefill fanout is
+\[
+P_{\mathrm{view}}(n,q)=\min \left(n-1,\ D(n,q)(q-1)\right),
+\]
+or
+\[
+H_{\mathrm{view}}(n,q)=1+P_{\mathrm{view}}(n,q)
+\]
+holders including the source node. The prefill stage replaces only the first
+data-spreading consensus round; the later verified rounds still run and certify
+the canonical epoch state. With \(q=6\) and \(D=10\), this means a node sends to
+\(50\) remote contacts, or \(51\) holders including itself, even though the
+tensor capacity is \(6^{10}=60{,}466{,}176\) validators.
+
+The implementation also models a trustless withholding profile. Let \(\rho\)
+be the route width per future frontier. The default profile uses
+\(\rho=1\). When the simulator is configured with
+\(\phi\) Byzantine full-payload withholders per branch, the route width becomes
+\(\rho=\phi+1\), and the planned remote fanout becomes
+\[
+P_{\rho}(n,q)=\min \left(n-1,\ \rho D(n,q)(q-1)\right).
+\]
+This keeps the single prefill hop, but increases initial availability
+replication so one configured withholding branch cannot orphan the block.
+
+\subsection{Quorum 0 Availability Boundary}
+
+We call this pre-consensus push \emph{quorum 0} because it happens before the
+first verified quorum round, but it is not a quorum certificate. A quorum 0
+delivery is only availability evidence: it stores a candidate block, its source,
+and its commitments. It does not admit transactions, finalize a block, advance
+membership, or change the validator set. Finality still requires the later
+verified dispatch, echo, verification, proposal, and commit sequence.
+
+Let \(R_e(u)\) be the deterministic quorum 0 recipient set for source validator
+\(u\) in epoch \(e\). Honest nodes compute \(R_e(u)\) from the current validator
+set \(V_e\), the epoch seed, \(u\)'s identity, \(q\), and \(D(n,q)\). Therefore a
+receiver can reject prefill from an unknown sender, a stale epoch, a reused
+nonce, or a sender-recipient pair that is not in \(R_e(u)\). The trustless path
+then binds the delivered bytes to the signed block header and signature-tree
+commitment before those bytes can participate in a verified quorum transcript.
+
+This boundary preserves the security claims despite the stage being
+non-consensus:
+\begin{description}
+\item[Byzantine behavior] A Byzantine source may withhold, equivocate, replay an
+old payload, or send malformed bytes during quorum 0. These actions can reduce
+availability or waste receiver work, but they cannot make invalid state final.
+Later verified rounds count only distinct current validator identities and
+validate block commitments before proposal or commit evidence is accepted.
+\item[Fault tolerance] Crash, slow, or partitioned recipients may miss prefill
+bytes. The route-width parameter \(\rho=\phi+1\) gives at least one live holder
+per modeled branch when at most \(\phi\) holders withhold. If availability is
+still insufficient, reconciliation and repair handle the missing block
+explicitly; the block is not silently finalized.
+\item[Sybil tolerance] Quorum 0 does not create validator identities. Recipient
+sets and holder evidence are derived from \(V_e\), and duplicate keys, outsider
+keys, or identity-shifted replay evidence do not increase vote counts. Public
+registration and reconnection remain separate supermajority admission
+procedures.
+\item[Consistency] Prefill moves bytes and commitments, not decisions. Once the
+same verified transcript and feature profile are committed, honest nodes still
+derive the same canonical epoch state. Conflicting quorum 0 payloads remain
+candidates unless a later verified certificate admits exactly one canonical
+view.
+\end{description}
+
+\subsection{Trusted and Trustless Paths}
+
+The implementation now distinguishes two v2 execution paths. In the code these
+are exposed as \texttt{TrustMode::Trusted} and \texttt{TrustMode::Verified};
+this paper uses \emph{trustless} and \emph{verified} interchangeably when
+describing the Byzantine-secure path.
+
+\begin{description}
+\item[Trusted path] assumes a private known-operator cluster. It uses the same
+deterministic topology and block-integrity checks, but treats membership as the
+authentication boundary. Runtime messages can be emitted with default
+signatures, dispatch bodies can be scanned through the hot trusted path, and
+availability fetches and deliveries can use trusted wrappers. This is the
+lowest-latency path, but it is not a public Byzantine-security claim.
+\item[Trustless/verified path] uses the full proof-bearing message sequence:
+dispatch, echo, verification, proposal, and commit. Votes are counted by
+distinct current validator identities, every accepted message is bound to the
+epoch, nonce, round, message kind, sender identity, and body being admitted,
+and dispatch payloads verify both block integrity and signature-tree evidence.
+\end{description}
+
+The epoch benchmark binary models these paths separately. For a two-layer
+\(q=6\) topology, the legacy trusted path has two data-moving stages, while
+the legacy verified path has ten proof-bearing network stages. With v2 prefill
+dispatch enabled, the first data-spreading verified round is replaced by one
+availability hop, so the same two-layer topology uses one prefill hop plus one
+five-message verified round. The trusted path remains a fire-and-forget data
+path: prefill improves first-round availability and later routing locality, but
+it does not add the four proof stages that only exist in the trustless path.
+The deployable binary keeps this driver behind \texttt{--auto-consensus}, while
+setting the default auto-driver horizon to the v2 two-round path. This makes the
+default node safe for embedding applications that want to drive epochs
+themselves, and v2-aligned for operators who explicitly enable the built-in
+healthy-quorum driver.
+
+\subsection{Production Runtime Surface}
+
+The deployable v2 runtime now includes production-facing persistence and
+recovery primitives in addition to the in-memory protocol state used by the
+simulator. A node may persist committed runtime state to a
+\texttt{RuntimeSnapshotV1}. This snapshot stores the committed epoch chain,
+local reachability metadata, trust mode, runtime mode, block queue capacity,
+and membership-removal policy. It intentionally excludes transient quorum
+votes, speculative consensus state, and in-flight local blocks. Restarted nodes
+therefore resume from the last committed checkpoint or use bounded catch-up
+reads, rather than replaying unfinished local votes as if they were committed
+state.
+
+Block payload durability is separated from committed epoch checkpoints.
+\texttt{DurableBlockStore} stores verified blocks by content hash and maintains
+a nonce index for operator repair and restart tooling. When
+\texttt{BLOSSOM\_BLOCK\_STORE} is configured, the TCP node serves
+\texttt{GetBlock(nonce)} and bounded \texttt{GetBlocksByHash} repair requests
+from this store. Blocks are written only after local submission or verified
+received/prefill/redispatch payload checks have passed; malformed or
+hash-mismatched payloads do not enter the durable store.
+
+The public wire surface also exposes read-only committed-chain recovery. The
+\texttt{EpochChain} request returns the local committed chain for small/local
+inspection, while \texttt{EpochChainRange} returns bounded pages for long-running
+nodes. Operator catch-up tools should prefer the range request so recovery does
+not require unbounded frame sizes.
+
+The runtime also exposes the first concrete v2 recovery message surfaces.
+Future-round consensus messages are buffered until the referenced round becomes
+current, except for non-empty prefill-seeded future verification that can
+already be checked locally. Signed round-skip vote and certificate messages
+bind the epoch, nonce, source round, target round, and data-dissemination
+manifest hash. A certificate advances the local runtime round only after it
+passes current-validator supermajority checks and the manifest proves
+Byzantine-safe carried-block availability. \texttt{EchoRequest} can now return
+a targeted \texttt{EchoReDispatch} from locally verified or durable block
+availability, and manifest repair can fetch carried blocks by hash from
+eligible replica holders before retrying assist. \texttt{EchoReDispatch} and
+\texttt{ReconcileResponse} insert recovered blocks into local verified
+availability only after hash, nonce, epoch, and trust-mode validation. The
+\texttt{ReconcileAppraisal}, \texttt{ReconcileRequest},
+\texttt{ReconcileResponse}, and \texttt{ReconcileCommit} messages establish
+the protocol envelope for rebuilt-state recovery. A \texttt{ReconcileCommit}
+can commit a locally verified rebuilt block set only after a distinct
+current-validator supermajority signs the rebuilt block-set hash. Speculative
+descendant replay remains recovery-driver policy rather than an implicit
+side-effect of the message.
+
+The reconnect path is now represented in runtime code rather than only in the
+simulator. A reconnecting validator still submits a signed \texttt{NodeAdmission}
+for the next epoch target, but the admission is staged locally only after
+distinct active validators sign \texttt{ReconnectVote} records. Each vote binds
+the voter key, candidate key, admission hash, catch-up epoch hash, and catch-up
+nonce. Duplicate votes, stale checkpoints, non-validator votes, Sybil identity
+changes, and mismatched admissions do not contribute to the reconnect
+supermajority. This keeps reconnect as a block-carried membership transition
+while making the catch-up and active-validator approval gate explicit.
+
+Discovery remains deliberately narrow. JSON bootstrap service files and
+bootstrap address-book sync seed reachability metadata for known peers, but
+they do not change verifier membership. Membership changes still require
+committed admission evidence. A global discovery network, deployment-specific
+rate limiting, key custody, backup/restore drills, monitoring thresholds, and
+external security review remain operator responsibilities, not consensus
+shortcuts.
+
+\input{sections/latency_topology}
+
+\subsection{Hot-Path Runtime Optimizations}
+
+The current v2 codebase also includes performance work that is independent of
+the prefill round reduction. A local history audit shows a sequence of
+hot-path changes before the fair-ordering branch: zero-copy block handles and
+shared block indexes, cached signing state, streamed protocol hashes, deferred
+local-block hashing until close, avoidance of accepted-dispatch block clones,
+cached hot wire frames, overlay broadcast, trusted dispatch scanning, and
+trusted transaction paths. These changes reduce local memory movement,
+repeated serialization, repeated hashing, and avoidable signature work inside
+the runtime path.
+
+These optimizations have different trust boundaries. Zero-copy handles,
+deferred hashing, cached frames, and shared indexes are mode-neutral: they
+improve the implementation without changing the proof requirement. Trusted
+dispatch scanning and unsigned trusted wrappers are mode-specific: they are
+valid only when membership is the deployment's authentication boundary. The
+trustless path still performs signed message verification, signature-tree
+validation, distinct-validator threshold checks, and authenticated availability
+transfer. Therefore the v2 performance story is not only ``one fewer round.''
+It is the combination of a shorter verified stage list after prefill dispatch
+and a lower-cost node hot path for the work that remains.
+
+\subsection{Propagation Policy Optimizations}
+
+The repository separates consensus safety from propagation-policy tuning in
+\path{crates/blossom-propagation}. The policy layer has two primary strategies.
+\texttt{PushFullBlocks} optimizes latency by sending the full payload directly,
+skipping recipients that are already known to hold the block. It is a one-hop
+strategy and is always admissible under the trustless boundary because the
+receiver still validates the block and consensus proof.
+\texttt{InventoryThenMissing} optimizes bandwidth by first advertising
+available hashes and then routing only missing blocks from selected holders. It
+adds an extra request/response step, so it is useful when the saved transfer
+time is larger than the added round-trip latency.
+
+This distinction is security critical. In trusted mode, a hash-only manifest
+can be sufficient because known membership is the trust boundary. In
+trustless mode, inventory-based propagation is admitted only when the manifest
+is holder-signed or quorum-certified, the redundancy plan leaves at least one
+live holder after the configured Byzantine withholders are removed, and the
+policy does not rely on a single unauthenticated holder during consensus. If
+those constraints fail, the implementation rejects the optimized policy rather
+than weakening consensus safety. The adaptive policy therefore changes
+\emph{how} bytes move, not \emph{which} data can be accepted.
+
+\subsection{Filtered Availability Transfer}
+
+The availability-gossip feature adds a second bandwidth optimization for
+applications whose block commands contain recipient-scoped payloads. A block
+can carry filtered transaction slots: public metadata, target commitments, and
+payload hashes move in the control path, while the full payload bytes are
+served later through filtered fetch and batch-delivery requests. Trusted mode
+uses trusted fetch and delivery wrappers. Trustless mode signs fetches and
+deliveries and verifies freshness, sender identity, payload hash, and target
+commitment before the data can satisfy a missing slot.
+
+This optimization is not a semantic shortcut. Filtered transfer changes the
+data plane by avoiding unnecessary bytes for nodes that are not targets of a
+payload, while the command hash, availability evidence, and validation gate
+remain deterministic inputs to the epoch transcript. The subset-gossip
+benchmark records this distinction with separate full-wire, subset-wire,
+repair, duplicate-suppression, and target-payload-completion metrics.
+
+\subsection{Default Trustless Epoch Ordering}
+
+The default trustless build enables fair block ordering, exposed in code under
+the fair-block-ordering compile-time feature. This feature is
+consensus-affecting: it changes the
+domain-separated epoch block tree from raw block-hash ordering to fair-order
+commitments. The active profile is labeled
+sha256+fair-block-ordering and is also encoded with a stable numeric
+feature code. Honest validators include the same feature-code byte sequence in
+the protocol hash namespace, so mixed raw-order and fair-order fleets reject
+one another before attempting to finalize an epoch.
+
+The hash implementation also contains an \texttt{insecure-fast-hash} feature
+for private experiments and non-consensus benchmarking. That feature switches
+the protocol hash namespace to an \texttt{xxh3-128x2} profile and is
+intentionally excluded from the default trustless profile. A deployment cannot
+silently mix SHA-256 validators and fast-hash validators because the active
+feature-code registry is part of the protocol hash namespace.
+
+Fair ordering is applied after blocks and transactions have entered the
+accepted set. It does not allow a node to make invalid data valid, and it does
+not change the quorum threshold. Instead, it derives an epoch-local ordering
+key from the canonical block transcript and the total transaction population.
+This prevents ledger-style applications from relying on raw hash order as a
+front-running surface. Explicit raw block-hash ordering remains available only
+for legacy or private compatibility builds that disable default features.
+
+\subsection{Runtime Reconciliation and Membership}
+
+The repository now contains runtime membership primitives and simulator-backed
+repair and reconnect behavior. Public nodes can submit a signed admission
+through \texttt{RegisterService}; that evidence is staged into a local block and
+only changes the verifier set if a supermajority of current verifiers commits
+the same admission at the epoch boundary. Dropped nodes do not re-enter merely
+by becoming reachable in the simulator model. A reconnecting node must ping
+active peers, obtain a catch-up proof for the current canonical state, and
+receive an admission supermajority. In trustless mode, these ping, catch-up,
+and admission thresholds are clamped to the same supermajority rule used
+elsewhere in the verified path. Duplicate votes, stale proofs, replayed
+evidence, and identity changes are counted as telemetry but do not increase the
+admission count.
+
+If summary repair cannot find a certified supermajority for an epoch hash, the
+simulator falls back to signed block-set reconciliation. The reconciliation
+path rebuilds the candidate epoch from signed manifests and requires
+supermajority agreement before admitting the result as canonical. These
+behaviors are implemented in \path{crates/blossom-sim/src/epoch.rs} and are
+covered by deterministic scenario tests.
+
+\subsection{Bounded Awaits and Round-Skip Evidence}
+
+The v2 implementation separates a slow validator from a Byzantine validator.
+A node may observe future-round progress and assist that future round, but only
+through evidence bound to the current epoch, nonce, source round, target round,
+and certified data manifest. The protocol helper in \path{src/round_skip.rs}
+defines signed round-skip votes and certificates that count only distinct
+current-validator identities under the same supermajority rule used by the
+verified path.
+
+The first fanout round is a data-availability boundary. If that round is
+skipped before a node's local block has entered the dissemination tree, the
+local block is dropped from the assisted future branch. If a later round is
+skipped after first fanout, the block is not dropped by default; it is carried
+forward by the certified manifest and remains eligible for repair and
+reconciliation. The manifest records per-block replica holders, so repair can
+reconstruct the full canonical data set from distributed replicas without
+requiring one peer to already hold the entire set immediately after first
+fanout. Data-bearing future-round votes require validation of the future body
+and parent data chain before they can contribute to advancement.
+
+\subsection{Telemetry and Observation}
+
+The v2 implementation embeds protocol telemetry and exports spans to the
+observer service in \path{crates/blossom-observer}. The observer is outside the
+measured node hot path, but the emitting cost inside each node is part of the
+runtime overhead. The current benchmark target is to preserve the telemetry
+overhead as an explicit protocol cost while keeping observer analysis separate
+from node finality measurements.
+
+\subsection{Benchmark Interpretation}
+
+The benchmark results should be read as implementation-aligned models, not as
+proofs that a deployment's network interface can sustain the required load. For
+\(n=36\), \(q=6\), and maximum-size blocks under the current frame limit, the
+model sends roughly the all-to-all lower-bound amount of full payload data. The
+remaining performance question is therefore dominated by the number of network
+stages, the supermajority latency ceiling, per-node bandwidth, and the cost of
+local verification.

@@ -1,0 +1,59 @@
+\section{Protocol Version Boundary}\label{version:boundary}
+
+This document uses two protocol names deliberately. \textbf{Version 1 (v1)} refers
+to the historical Blossom design and the measured deployment benchmark baseline.
+\textbf{Version 2 (v2)} refers to the implementation-aligned protocol described
+by the current code, proofs, and projection model. The distinction matters
+because the paper preserves some v1 language for continuity, while the current
+trustless protocol claims are made only for v2.
+
+\subsection{Version 1: Historical Baseline}\label{version:v1}
+
+Version 1 introduced the core Blossom idea: organize \(n\) validators into a
+deterministic quorum tensor of quorum size \(q\), move block data across
+\(\lceil\log_q n\rceil\) quorum frontiers, and let each validator independently
+verify the same accumulated epoch state. The measured AWS benchmark figures in
+this paper are v1 deployment measurements unless a figure explicitly labels a
+v2 overlay.
+
+The v1 propagation model treated each tensor frontier as a data-spreading
+consensus wave. When a first-wave quorum failed, older versions mitigated the
+availability risk by describing a second recursion through the consensus tree.
+That second recursion is important historically, but it is not the default
+epoch path claimed for the v2 trustless protocol.
+
+\subsection{Version 2: Implementation-Aligned Protocol}\label{version:v2}
+
+Version 2 keeps the deterministic quorum tensor, the \(q=6\) production
+profile, and the supermajority principle, but changes the data-availability
+path. It also makes the deployment trust boundary explicit. The code exposes a
+trusted path for private known-operator clusters and a verified path for
+trustless operation. The trusted path treats membership as the safety boundary
+and optimizes for direct dispatch. The verified path signs and verifies the
+proof-bearing messages that establish public safety.
+
+Before verified consensus begins, v2 performs deterministic prefill dispatch:
+each node sends its local block to the future tensor contacts that will carry
+that block through later rounds. This one-hop prefill replaces only the old
+first data-spreading consensus wave. Later verified rounds still run, and
+their dispatch, echo, verification, proposal, and commit evidence certifies
+the canonical epoch state.
+
+The v2 proof boundary also includes pieces that were not fully specified by
+the historical narrative: signed manifests, runtime reconciliation,
+round-skip evidence, reconnect admission, feature-code compatibility,
+mode-gated propagation policies, filtered availability transfer, and fair block
+ordering under the \texttt{sha256+fair-block-ordering} profile. These behaviors
+are the current trustless claims of the paper. Trusted-mode optimizations are
+implementation-supported private-cluster optimizations, but they are not
+substitutes for the verified path's Byzantine-safety assumptions.
+
+\subsection{How to Read This Document}\label{version:reading}
+
+When the paper compares v1 and v2, v1 is the baseline and v2 is the current
+implementation-aligned model. If an older protocol description conflicts with
+\S\ref{impl:v2}, \S\ref{proofs:v2}, or \S\ref{notation:glossary}, the v2
+implementation-aligned sections are normative. The benchmark section should be
+read similarly: historical charts are v1 measurements, while blue v2 curves are
+implementation-aligned overlays that project the v2 path onto the same
+scenarios for comparison.

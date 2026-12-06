@@ -1,0 +1,119 @@
+\subsection{Live Latency Topology}\label{impl:latency-topology}
+
+Blossom maintains a live geometric view of peer proximity alongside the
+address book. This view is not a second routing protocol and does not require
+every pair of nodes to communicate directly. Each node smooths its measured
+round-trip time (RTT) to the peers it already contacts, publishes a bounded set
+of those reporter-owned relationships as application metadata, and merges
+authenticated observations from other nodes. The resulting sparse relationship
+set can estimate the RTT between two nodes that have never contacted one
+another when they share enough measured anchors. This follows the established
+network-coordinate objective of predicting RTT without first probing every
+possible pair, while using explicit anchor trilateration rather than an
+iterative force model \cite{Dabek2004Vivaldi}.
+
+Let \(r_{u\rightarrow v}^{(j)}\) be the \(j\)-th RTT sample reported by node
+\(u\) for peer \(v\). The implementation stores the exponentially weighted
+moving average
+\[
+    \widehat r_{u\rightarrow v}^{(j)}
+    = \gamma r_{u\rightarrow v}^{(j)}
+    +(1-\gamma)\widehat r_{u\rightarrow v}^{(j-1)},
+    \qquad 0<\gamma\leq 1,
+\]
+with default \(\gamma=0.25\). When both directions are fresh, the undirected
+relationship distance used by the geometric model is
+\[
+    d_{uv}=\frac{\widehat r_{u\rightarrow v}
+                       +\widehat r_{v\rightarrow u}}{2}.
+\]
+When only one direction is available, Blossom uses that measured RTT as the
+current relationship distance. This fallback is practical but weaker: Internet
+routing can be asymmetric, so a one-sided value is a proximity observation,
+not proof of a symmetric physical distance. Relationships older than the
+configured freshness window are excluded; the current default is 30 seconds.
+
+\input{figures/latency_topology}
+
+For an unmeasured pair \(u,v\), let \(\mathcal A_{uv}\) be the set of nodes
+with fresh measured relationships to both \(u\) and \(v\). Every common anchor
+\(k\in\mathcal A_{uv}\) supplies the triangle-inequality interval
+\[
+    |d_{uk}-d_{vk}|\leq d_{uv}\leq d_{uk}+d_{vk}.
+\]
+Using every common anchor tightens the admissible interval to
+\[
+    L_{uv}=\max_{k\in\mathcal A_{uv}}|d_{uk}-d_{vk}|,
+    \qquad
+    U_{uv}=\min_{k\in\mathcal A_{uv}}(d_{uk}+d_{vk}).
+\]
+These bounds require no Euclidean-coordinate assumption. If a usable anchor
+triple is unavailable, Blossom returns the conservative estimate \(U_{uv}\),
+not an apparently precise midpoint.
+
+When three common anchors \(a,b,c\) have fresh pairwise distances and are not
+collinear, Blossom places them in a local two-dimensional coordinate frame:
+\[
+    p_a=(0,0),\qquad p_b=(d_{ab},0),
+\]
+and for any node \(z\) measured against \(a\) and \(b\), the law of cosines
+gives
+\[
+    x_z=\frac{d_{az}^{2}-d_{bz}^{2}+d_{ab}^{2}}{2d_{ab}},
+    \qquad
+    |y_z|=\sqrt{\max(0,d_{az}^{2}-x_z^{2})}.
+\]
+The measurement \(d_{cz}\) selects the sign of \(y_z\): Blossom evaluates both
+reflections and retains the one whose distance to \(p_c\) has the smaller
+absolute residual. Applying this construction to \(u\) and \(v\) produces
+\[
+    \widetilde d_{uv}=\lVert p_u-p_v\rVert_2,
+    \qquad
+    \widehat d_{uv}=\min(U_{uv},\max(L_{uv},\widetilde d_{uv})).
+\]
+If several anchor triples are available, the implementation selects exactly
+one deterministic, geometrically spread triple with a bounded linear scan. For
+at most three deterministic seed anchors, Blossom chooses the farthest
+connected anchor as the baseline endpoint and then the third anchor with the
+greatest valid altitude from that baseline. The first usable triple terminates
+the scan. Locating a node therefore consumes its three routes to those anchors
+and performs one law-of-cosines solve; there is no all-pairs or combinatorial
+residual search. All fresh common anchors still contribute to \(L_{uv}\) and
+\(U_{uv}\), and the final estimate is clamped to that full interval.
+
+Blossom maintains a compact adjacency index when a relationship is first
+observed or merged. An estimate intersects only the two requested nodes'
+neighbor sets and reads the relevant fresh distances directly; it never
+reconstructs the global topology. All trigonometric work remains demand-driven
+and runs only when an application requests an unmeasured estimate or
+nearest-peer selection. Updating an existing RTT and publishing local
+relationships do not perform coordinate reconstruction, so topology inference
+is absent from the message and heartbeat hot paths.
+
+\paragraph{Exactness under the model.}
+Assume RTT is an exact Euclidean distance in two dimensions and \(a,b,c\) are
+non-collinear anchors with exact pairwise distances. Subtracting the two circle
+equations centered at \(a\) and \(b\) yields the displayed unique value of
+\(x_z\). Substitution into the circle centered at \(a\) yields exactly two
+reflections, \(y_z\) and \(-y_z\). Because \(c\) is not on the baseline
+\(ab\), its exact distance distinguishes those reflections except when \(z\)
+lies on the baseline, where both expressions describe the same point.
+Therefore the construction recovers \(p_u\) and \(p_v\) up to one common rigid
+reflection, which preserves Euclidean distance; hence
+\(\widetilde d_{uv}=d_{uv}\). The triangle inequalities also hold, so clamping
+does not change the exact result.
+
+\paragraph{Operational limits and safety.}
+Internet RTT is not generally an exact low-dimensional Euclidean metric.
+Queueing, asymmetric routes, policy routing, and route changes can violate a
+triangle or make different anchor triples disagree. Blossom therefore rejects
+a geometrically impossible selected triple, falls back to the conservative
+all-anchor bound, expires stale relationships, and exposes whether an estimate
+was direct, trilaterated, or only bounded. A large transfer may still justify a direct
+probe before source selection because RTT alone does not measure available
+goodput. The topology is a performance hint for selecting a nearby holder or
+replica; it cannot admit a member, satisfy a vote threshold, certify payload
+integrity, or change consensus state. Metadata is accepted only when its
+reporter identity is authenticated and every relationship is owned by that
+reporter. False reports can degrade source selection, but they cannot make
+invalid state final.
