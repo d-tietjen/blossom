@@ -5,8 +5,8 @@ threshold algorithms. The normal Rust test suite remains the first line of
 feedback; these proofs are optional layers that can be run when the matching
 toolchain is installed.
 
-The protocol-level fail-closed algorithms and expected halt/crash boundaries
-are summarized in the root whitepaper PDF.
+The protocol-level fail-closed algorithms and expected halt and crash
+boundaries are summarized in the [Blossom v2 whitepaper source](../paper/blossom-v2/main_v2.tex).
 
 To run every available verifier and continue through partial failures:
 
