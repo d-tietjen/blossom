@@ -328,9 +328,36 @@ impl TcpNode {
         &self,
         config: &ConsensusDriverConfig,
     ) -> Result<ConsensusDriverTick> {
-        self.runtime.retry_verified_epoch_publication()?;
+        self.drive_consensus(config, None).await
+    }
+
+    /// Runs a consensus tick for the target used to prepare a local block.
+    /// A stale target returns an empty tick, and dispatch remains bound to the
+    /// requested target if the certified head advances during the tick.
+    pub async fn drive_consensus_for_target(
+        &self,
+        config: &ConsensusDriverConfig,
+        target: &EpochTarget,
+    ) -> Result<ConsensusDriverTick> {
+        self.drive_consensus(config, Some(target)).await
+    }
+
+    async fn drive_consensus(
+        &self,
+        config: &ConsensusDriverConfig,
+        required_target: Option<&EpochTarget>,
+    ) -> Result<ConsensusDriverTick> {
         let mut tick = ConsensusDriverTick::default();
+        if let Some(target) = required_target
+            && self.runtime.next_epoch_target()? != *target
+        {
+            return Ok(tick);
+        }
+        self.runtime.retry_verified_epoch_publication()?;
         let drive_target = self.runtime.next_epoch_target()?;
+        if required_target.is_some_and(|target| *target != drive_target) {
+            return Ok(tick);
+        }
         let catch_up_peers = self.runtime.epoch_started_catch_up_services()?;
         if !catch_up_peers.is_empty() {
             tick.catch_up_updates = self

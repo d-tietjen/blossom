@@ -78,6 +78,41 @@ fn six_node_tcp_runtime() -> (TcpNode, Vec<Keypair>) {
 }
 
 #[tokio::test]
+async fn target_scoped_consensus_tick_leaves_the_next_dispatch_available() {
+    let (node, _) = tcp_node();
+    let runtime = &node.runtime;
+    let stale = runtime.next_epoch_target().unwrap();
+    let mut block = Block::empty_with_nonce(stale.nonce);
+    block.body.last_epoch = stale.last_epoch;
+    block.body.txs.push(Transaction::new(b"first epoch"));
+    runtime.submit_local_block(block).unwrap();
+    assert!(runtime.try_produce_dispatch(0).unwrap().is_some());
+    assert!(runtime.try_produce_verification(0).unwrap().is_some());
+    assert!(runtime.try_produce_proposal(0).unwrap().is_some());
+    assert!(runtime.try_produce_commit(0).unwrap().is_some());
+    let current = runtime.next_epoch_target().unwrap();
+    assert_ne!(current, stale);
+
+    let config = ConsensusDriverConfig::default();
+    let tick = node
+        .drive_consensus_for_target(&config, &stale)
+        .await
+        .unwrap();
+    assert_eq!(tick.broadcasts(), 0);
+    assert_eq!(tick.catch_up_updates, 0);
+
+    let mut block = Block::empty_with_nonce(current.nonce);
+    block.body.last_epoch = current.last_epoch;
+    block.body.txs.push(Transaction::new(b"current epoch"));
+    runtime.submit_local_block(block).unwrap();
+    let tick = node
+        .drive_consensus_for_target(&config, &current)
+        .await
+        .unwrap();
+    assert_eq!(tick.dispatch_broadcasts, 1);
+}
+
+#[tokio::test]
 async fn handle_request_returns_health_and_errors() {
     let (node, keypair) = tcp_node();
 
