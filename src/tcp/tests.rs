@@ -113,7 +113,7 @@ async fn target_scoped_consensus_tick_leaves_the_next_dispatch_available() {
 }
 
 #[tokio::test]
-async fn verified_decision_delivery_retries_full_frames_after_a_missing_decision() {
+async fn verified_decision_delivery_uses_proof_first_and_falls_back_on_rejection() {
     fn verified_node(identity: NodeIdentity, directory: &std::path::Path) -> TcpNode {
         let config = RuntimeConfig::new(identity)
             .with_verified_epoch_log_path(directory.join("epochs"))
@@ -136,13 +136,20 @@ async fn verified_decision_delivery_retries_full_frames_after_a_missing_decision
         panic!("expected one decision request");
     };
     let [
-        decision @ ViewEnvelope::Decision { .. },
+        decision @ ViewEnvelope::Decision { proof, .. },
         portable @ ViewEnvelope::Portable { .. },
     ] = messages.as_slice()
     else {
         panic!("expected a decision followed by its portable share");
     };
     let combined = WireRequest::VerifiedViews(messages.clone());
+    let compact = WireRequest::VerifiedViews(vec![
+        ViewEnvelope::Decision {
+            proof: proof.clone(),
+            blocks: BTreeMap::new(),
+        },
+        portable.clone(),
+    ]);
     let decision = WireRequest::VerifiedViews(vec![decision.clone()]);
     let portable = WireRequest::VerifiedViews(vec![portable.clone()]);
     let full_retry = vec![decision.clone(), portable.clone()];
@@ -162,16 +169,17 @@ async fn verified_decision_delivery_retries_full_frames_after_a_missing_decision
         let mut receiver = verified_node(identity.clone(), durable_dir.path());
         let (mut stream, _) = listener.accept().await.unwrap();
         for (step, expected) in [
-            &combined, &portable, &portable, &decision, &portable, &portable,
+            &compact, &combined, &portable, &compact, &portable, &compact, &decision, &portable,
+            &portable,
         ]
         .into_iter()
         .enumerate()
         {
-            if step == 1 {
+            if step == 2 {
                 drop(receiver);
                 receiver = verified_node(identity.clone(), durable_dir.path());
             }
-            if step == 2 {
+            if step == 4 {
                 receiver = verified_node(identity.clone(), fresh_dir.path());
             }
             let Some(WireRequestFrame::Request(received)) =
@@ -184,9 +192,11 @@ async fn verified_decision_delivery_retries_full_frames_after_a_missing_decision
                 borsh::to_vec(expected).unwrap()
             );
             let result = receiver.handle_request(received).await;
-            let response = if step == 2 {
+            let response = if matches!(step, 0 | 4 | 5) {
                 let error = result.unwrap_err();
-                assert!(error.to_string().contains("requires a durable decision"));
+                if step == 4 {
+                    assert!(error.to_string().contains("requires a durable decision"));
+                }
                 WireResponse::Error(error.to_string())
             } else {
                 let response = result.unwrap();
@@ -197,7 +207,13 @@ async fn verified_decision_delivery_retries_full_frames_after_a_missing_decision
         }
     });
     tokio::time::timeout(Duration::from_secs(10), async {
-        for requests in std::iter::once(vec![original]).chain(std::iter::repeat_n(full_retry, 4)) {
+        for (attempt, requests) in std::iter::once(vec![original])
+            .chain(std::iter::repeat_n(full_retry, 5))
+            .enumerate()
+        {
+            if attempt == 2 {
+                *sender.verified_decision_delivery.lock().unwrap() = None;
+            }
             sender
                 .broadcast_verified_views(vec![service.clone()], requests)
                 .await
