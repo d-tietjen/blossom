@@ -815,10 +815,17 @@ impl TcpNode {
             let request = if self.runtime.trust_mode().is_trusted() {
                 WireRequest::EpochChain
             } else {
+                let available = self.runtime.certified_epoch_ingress_capacity()?;
+                if max_epochs != 0 && available == 0 {
+                    return Err(BlossomError::VerifiedArchiveBackpressure {
+                        available,
+                        requested: max_epochs as usize,
+                    });
+                }
                 WireRequest::CertifiedEpochSuffix {
                     anchor_hash: local_tip.last_epoch,
                     anchor_nonce: local_tip.last_epoch_nonce,
-                    max_epochs,
+                    max_epochs: max_epochs.min(available as u32),
                 }
             };
             match self.services.request(service, &request).await {
@@ -1529,7 +1536,7 @@ async fn handle_runtime_request(
             runtime.receive_filtered_payload_batch(delivery)?,
         )),
         WireRequest::State => Ok(WireResponse::State(runtime.status()?)),
-        WireRequest::EpochChain => Ok(WireResponse::EpochChain(runtime.epochchain())),
+        WireRequest::EpochChain => Ok(WireResponse::EpochChain(runtime.epochchain_for_transfer()?)),
         WireRequest::CertifiedEpochSuffix {
             anchor_hash,
             anchor_nonce,

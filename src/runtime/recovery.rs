@@ -4,6 +4,8 @@ use super::*;
 
 impl NodeRuntime {
     /// Returns a clone of the complete locally retained epoch chain.
+    /// With bounded verified history this is the resident suffix, while
+    /// [`Self::epoch_by_nonce`] reads evicted epochs fallibly.
     pub fn epochchain(&self) -> EpochChain {
         self.inner
             .state
@@ -17,6 +19,8 @@ impl NodeRuntime {
     ///
     /// Verified-mode catch-up must use [`Self::certified_epoch_suffix`] so every
     /// installed epoch remains certificate-checked against its predecessor.
+    /// Bounded verified history exposes only its resident portion here; use
+    /// [`Self::try_epochchain_range`] to read an archived range.
     pub fn epochchain_range(&self, from_nonce: Nonce, max_epochs: usize) -> EpochChain {
         let max_epochs = max_epochs.min(4096);
         let state = self.inner.state.read().expect("state lock poisoned");
@@ -30,6 +34,106 @@ impl NodeRuntime {
                 .cloned()
                 .collect(),
         }
+    }
+
+    /// Returns one owned epoch, authenticating an evicted record against its
+    /// digest before decoding it. Returns `None` only above the installed head.
+    pub fn epoch_by_nonce(&self, nonce: Nonce) -> Result<Option<Epoch>> {
+        let (resident_start, head_nonce) = {
+            let state = self.inner.state.read().expect("state lock poisoned");
+            let chain = &state.epochchain.epochchain;
+            let first = chain.first().ok_or(BlossomError::EmptyEpochChain)?;
+            let head = chain.last().ok_or(BlossomError::EmptyEpochChain)?;
+            if let Some(epoch) = resident_epoch(chain, nonce) {
+                return Ok(Some(epoch.clone()));
+            }
+            (first.body.nonce, head.body.nonce)
+        };
+        if nonce > head_nonce {
+            return Ok(None);
+        }
+        if nonce >= resident_start {
+            return Err(BlossomError::InvalidEpochNonce);
+        }
+        let log = self
+            .inner
+            .verified_epoch_log
+            .as_ref()
+            .ok_or_else(|| BlossomError::Io("evicted epoch has no durable archive".into()))?;
+        let detached = {
+            let log = log
+                .lock()
+                .map_err(|_| BlossomError::Io("verified epoch log lock poisoned".into()))?;
+            let index =
+                usize::try_from(nonce.value()).map_err(|_| BlossomError::InvalidEpochNonce)?;
+            let detached = log.detached_range(index, 1, usize::MAX)?;
+            if detached.len() != 1 {
+                return Err(BlossomError::Io(
+                    "evicted epoch has no durable record".into(),
+                ));
+            }
+            detached
+        };
+        Ok(detached.read()?.pop())
+    }
+
+    /// Reads up to 4096 consecutive epochs, including authenticated archived
+    /// records, within one configured wire-frame byte budget.
+    pub fn try_epochchain_range(&self, from_nonce: Nonce, max_epochs: usize) -> Result<EpochChain> {
+        let mut epochs = Vec::new();
+        let mut remaining = crate::wire::configured_max_frame_size()
+            .min(u32::MAX as usize)
+            .saturating_sub(std::mem::size_of::<u32>());
+        let mut nonce = from_nonce;
+        for _ in 0..max_epochs.min(MAX_CERTIFIED_EPOCH_SUFFIX) {
+            let Some(epoch) = self.epoch_by_nonce(nonce)? else {
+                break;
+            };
+            let encoded_len = borsh::object_length(&epoch)
+                .map_err(|error| BlossomError::WireProtocol(error.to_string()))?;
+            if encoded_len > remaining {
+                if epochs.is_empty() {
+                    return Err(BlossomError::InvalidFrameSize(encoded_len));
+                }
+                break;
+            }
+            remaining -= encoded_len;
+            epochs.push(epoch);
+            let Some(next) = nonce.value().checked_add(1) else {
+                break;
+            };
+            nonce = Nonce::new(next);
+        }
+        Ok(EpochChain { epochchain: epochs })
+    }
+
+    pub(crate) fn epochchain_for_transfer(&self) -> Result<EpochChain> {
+        if self.inner.bounded_verified_history.is_some() {
+            return Err(BlossomError::InvalidConfiguration(
+                "full epoch-chain transfer is unavailable with bounded verified history; use certified suffix pages".into(),
+            ));
+        }
+        Ok(self.epochchain())
+    }
+
+    fn complete_epochchain_for_snapshot(&self, resident: EpochChain) -> Result<EpochChain> {
+        if self.inner.bounded_verified_history.is_none() {
+            return Ok(resident);
+        }
+        let first_nonce = resident
+            .epochchain
+            .first()
+            .ok_or(BlossomError::EmptyEpochChain)?
+            .body
+            .nonce;
+        let mut epochs = Vec::new();
+        for value in 0..first_nonce.value() {
+            epochs.push(self.epoch_by_nonce(Nonce::new(value))?.ok_or_else(|| {
+                BlossomError::Io("installed epoch disappeared while building snapshot".into())
+            })?);
+        }
+        epochs.extend(resident.epochchain);
+        Ok(EpochChain { epochchain: epochs })
     }
 
     /// Returns a bounded certified suffix after an exact local anchor.
@@ -73,25 +177,60 @@ impl NodeRuntime {
         anchor_nonce: Nonce,
         max_epochs: usize,
     ) -> Result<CertifiedEpochSuffix> {
-        let first_index = usize::try_from(anchor_nonce.value())
-            .ok()
-            .and_then(|index| index.checked_add(1))
+        let anchor_index =
+            usize::try_from(anchor_nonce.value()).map_err(|_| BlossomError::InvalidEpochNonce)?;
+        let first_index = anchor_index
+            .checked_add(1)
             .ok_or(BlossomError::InvalidEpochNonce)?;
-        let (limit, state_len) = {
+        let (limit, state_end, resident_start) = {
             let state = self.inner.state.read().expect("state lock poisoned");
             let chain = &state.epochchain.epochchain;
-            if !chain.get(first_index - 1).is_some_and(|anchor| {
-                anchor.hash == anchor_hash && anchor.body.nonce == anchor_nonce
-            }) {
+            let first = chain.first().ok_or(BlossomError::EmptyEpochChain)?;
+            let head = chain.last().ok_or(BlossomError::EmptyEpochChain)?;
+            if anchor_nonce > head.body.nonce {
                 return Err(BlossomError::InvalidEpochNonce);
             }
+            if anchor_nonce >= first.body.nonce
+                && resident_epoch(chain, anchor_nonce)
+                    .is_none_or(|anchor| anchor.hash != anchor_hash)
+            {
+                return Err(BlossomError::InvalidEpochNonce);
+            }
+            let available = head.body.nonce.value() - anchor_nonce.value();
             (
                 max_epochs
                     .min(MAX_CERTIFIED_EPOCH_SUFFIX)
-                    .min(chain.len().saturating_sub(first_index)),
-                chain.len(),
+                    .min(usize::try_from(available).unwrap_or(usize::MAX)),
+                usize::try_from(head.body.nonce.value())
+                    .ok()
+                    .and_then(|index| index.checked_add(1))
+                    .ok_or(BlossomError::InvalidEpochNonce)?,
+                first.body.nonce,
             )
         };
+        let log = self.inner.verified_epoch_log.as_ref().ok_or_else(|| {
+            BlossomError::InvalidConfiguration(
+                "background verified storage requires an epoch archive".into(),
+            )
+        })?;
+        if anchor_nonce < resident_start {
+            let anchor_record = {
+                let log = log
+                    .lock()
+                    .map_err(|_| BlossomError::Io("verified epoch log lock poisoned".into()))?;
+                if log.hash_at(anchor_nonce) != Some(anchor_hash) {
+                    return Err(BlossomError::InvalidEpochNonce);
+                }
+                log.detached_range(anchor_index, 1, usize::MAX)?
+            };
+            if anchor_record
+                .read()?
+                .first()
+                .is_none_or(|epoch| epoch.hash != anchor_hash)
+            {
+                return Err(BlossomError::InvalidEpochNonce);
+            }
+        }
         let empty = CertifiedEpochSuffix {
             version: CERTIFIED_EPOCH_SUFFIX_VERSION,
             group_id: self.inner.group_id,
@@ -110,43 +249,47 @@ impl NodeRuntime {
         let mut remaining = frame_limit
             .checked_sub(empty_payload_len)
             .ok_or(BlossomError::InvalidFrameSize(empty_payload_len))?;
-        let log = self.inner.verified_epoch_log.as_ref().ok_or_else(|| {
-            BlossomError::InvalidConfiguration(
-                "background verified storage requires an epoch archive".into(),
-            )
-        })?;
-        let (durable_count, detached) = {
+        let (detached, tail) = {
             let log = log
                 .lock()
                 .map_err(|_| BlossomError::Io("verified epoch log lock poisoned".into()))?;
-            (
-                log.count(),
-                log.detached_range(first_index, limit, remaining)?,
-            )
-        };
-        remaining -= detached.wire_len();
-        let next_index = first_index + detached.len();
-        let mut tail = Vec::new();
-        if next_index >= durable_count && next_index < state_len && detached.len() < limit {
-            let state = self.inner.state.read().expect("state lock poisoned");
-            for epoch in state.epochchain.epochchain[next_index..state_len]
-                .iter()
-                .take(limit - detached.len())
-            {
-                let encoded_len = borsh::object_length(epoch)
-                    .map_err(|error| BlossomError::WireProtocol(error.to_string()))?;
-                if encoded_len > remaining {
-                    if next_index == first_index && tail.is_empty() {
-                        return Err(BlossomError::InvalidFrameSize(
-                            empty_payload_len.saturating_add(encoded_len),
-                        ));
+            let durable_count = log.count();
+            let detached = log.detached_range(first_index, limit, remaining)?;
+            remaining -= detached.wire_len();
+            let next_index = first_index + detached.len();
+            let mut tail = Vec::new();
+            if next_index >= durable_count && next_index < state_end && detached.len() < limit {
+                let state = self.inner.state.read().expect("state lock poisoned");
+                let chain = &state.epochchain.epochchain;
+                let current_start = chain
+                    .first()
+                    .ok_or(BlossomError::EmptyEpochChain)?
+                    .body
+                    .nonce
+                    .value() as usize;
+                let start = next_index.checked_sub(current_start).ok_or_else(|| {
+                    BlossomError::Io("resident history moved beyond the archive boundary".into())
+                })?;
+                let end = state_end
+                    .checked_sub(current_start)
+                    .ok_or(BlossomError::InvalidEpochNonce)?;
+                for epoch in chain[start..end].iter().take(limit - detached.len()) {
+                    let encoded_len = borsh::object_length(epoch)
+                        .map_err(|error| BlossomError::WireProtocol(error.to_string()))?;
+                    if encoded_len > remaining {
+                        if next_index == first_index && tail.is_empty() {
+                            return Err(BlossomError::InvalidFrameSize(
+                                empty_payload_len.saturating_add(encoded_len),
+                            ));
+                        }
+                        break;
                     }
-                    break;
+                    remaining -= encoded_len;
+                    tail.push(epoch.clone());
                 }
-                remaining -= encoded_len;
-                tail.push(epoch.clone());
             }
-        }
+            (detached, tail)
+        };
         let mut suffix = empty;
         suffix.epochs = detached.read()?;
         suffix.epochs.extend(tail);
@@ -226,6 +369,7 @@ impl NodeRuntime {
         if suffix.epochs.is_empty() {
             return Ok(false);
         }
+        self.prepare_bounded_epoch_ingress(&mut state, suffix.epochs.len())?;
         self.append_verified_epochs(&state.epochchain, &suffix.epochs)?;
         state.epochchain.epochchain.extend(suffix.epochs);
         drop(state);
@@ -335,47 +479,62 @@ impl NodeRuntime {
     }
 
     /// Builds a validated public-only snapshot of the runtime.
+    /// Bounded verified history materializes its archived prefix for this
+    /// explicit export; archive I/O occurs after releasing the runtime state.
     pub fn snapshot(&self) -> Result<RuntimeSnapshotV1> {
-        let state = self.inner.state.read().expect("state lock poisoned");
-        let self_public_key = state.self_node.public_key();
-        let now_unix_millis = service_unix_time_millis();
-        let address_book = self
-            .inner
-            .address_book
-            .read()
-            .expect("address book lock poisoned")
-            .clone()
-            .into_services();
-        let signed_service_records = self
-            .inner
-            .address_book
-            .read()
-            .expect("address book lock poisoned")
-            .signed_records()
-            .filter(|record| record.body.expires_at_unix_millis > now_unix_millis)
-            .cloned()
-            .collect();
-        let mut membership_lease_watermarks = self
-            .inner
-            .membership_lease_watermarks
-            .lock()
-            .expect("membership lease watermark lock poisoned");
-        membership_lease_watermarks
-            .retain(|_, watermark| watermark.expires_at_unix_millis > now_unix_millis);
-        let membership_lease_watermark_hashes = membership_lease_watermarks
-            .iter()
-            .map(|(challenge, watermark)| (*challenge, watermark.statement_hash))
-            .collect();
-        let membership_lease_watermark_expiries = membership_lease_watermarks
-            .iter()
-            .map(|(challenge, watermark)| (*challenge, watermark.expires_at_unix_millis))
-            .collect();
-        drop(membership_lease_watermarks);
+        let (
+            resident,
+            self_public_key,
+            address_book,
+            signed_service_records,
+            membership_lease_watermark_hashes,
+            membership_lease_watermark_expiries,
+        ) = {
+            let state = self.inner.state.read().expect("state lock poisoned");
+            let resident = state.epochchain.clone();
+            let self_public_key = state.self_node.public_key();
+            let now_unix_millis = service_unix_time_millis();
+            let book = self
+                .inner
+                .address_book
+                .read()
+                .expect("address book lock poisoned");
+            let address_book = book.clone().into_services();
+            let signed_service_records = book
+                .signed_records()
+                .filter(|record| record.body.expires_at_unix_millis > now_unix_millis)
+                .cloned()
+                .collect();
+            drop(book);
+            let mut watermarks = self
+                .inner
+                .membership_lease_watermarks
+                .lock()
+                .expect("membership lease watermark lock poisoned");
+            watermarks.retain(|_, watermark| watermark.expires_at_unix_millis > now_unix_millis);
+            let watermark_hashes = watermarks
+                .iter()
+                .map(|(challenge, watermark)| (*challenge, watermark.statement_hash))
+                .collect();
+            let watermark_expiries = watermarks
+                .iter()
+                .map(|(challenge, watermark)| (*challenge, watermark.expires_at_unix_millis))
+                .collect();
+            (
+                resident,
+                self_public_key,
+                address_book,
+                signed_service_records,
+                watermark_hashes,
+                watermark_expiries,
+            )
+        };
+        let epochchain = self.complete_epochchain_for_snapshot(resident)?;
         let snapshot = RuntimeSnapshotV1 {
             version: RuntimeSnapshotV1::VERSION,
             group_id: self.inner.group_id,
             self_public_key,
-            epochchain: state.epochchain.clone(),
+            epochchain,
             address_book,
             signed_service_records,
             block_cap: self.inner.block_cap,
@@ -435,7 +594,77 @@ impl NodeRuntime {
             return Ok(false);
         };
         archive.send_replace(nonce);
+        if let Some(limit) = self.inner.bounded_verified_history {
+            let mut state = self.inner.state.write().expect("state lock poisoned");
+            let resident = &mut state.epochchain.epochchain;
+            let evictable = resident
+                .iter()
+                .take_while(|epoch| epoch.body.nonce < nonce)
+                .count();
+            let excess = resident.len().saturating_sub(limit.get() - 1);
+            resident.drain(..excess.min(evictable));
+        }
         Ok(true)
+    }
+
+    /// Maximum number of certified epochs that can be installed atomically
+    /// before the background archive must advance.
+    pub fn certified_epoch_ingress_capacity(&self) -> Result<usize> {
+        let state = self.inner.state.read().expect("state lock poisoned");
+        self.bounded_epoch_ingress_capacity(&state)
+    }
+
+    fn bounded_epoch_ingress_capacity(&self, state: &LocalState) -> Result<usize> {
+        let Some(limit) = self.inner.bounded_verified_history else {
+            return Ok(MAX_CERTIFIED_EPOCH_SUFFIX);
+        };
+        let archived = self.verified_epoch_archive_nonce().ok_or_else(|| {
+            BlossomError::InvalidConfiguration(
+                "bounded verified history requires a durable archive watermark".into(),
+            )
+        })?;
+        let resident = &state.epochchain.epochchain;
+        let evictable = resident
+            .iter()
+            .take_while(|epoch| epoch.body.nonce < archived)
+            .count();
+        Ok(limit
+            .get()
+            .saturating_sub(resident.len() - evictable)
+            .min(MAX_CERTIFIED_EPOCH_SUFFIX))
+    }
+
+    pub(super) fn prepare_bounded_epoch_ingress(
+        &self,
+        state: &mut LocalState,
+        incoming: usize,
+    ) -> Result<()> {
+        let Some(limit) = self.inner.bounded_verified_history else {
+            return Ok(());
+        };
+        let available = self.bounded_epoch_ingress_capacity(state)?;
+        if incoming > available {
+            return Err(BlossomError::VerifiedArchiveBackpressure {
+                available,
+                requested: incoming,
+            });
+        }
+        let archived = self.verified_epoch_archive_nonce().ok_or_else(|| {
+            BlossomError::InvalidConfiguration(
+                "bounded verified history requires a durable archive watermark".into(),
+            )
+        })?;
+        let resident = &mut state.epochchain.epochchain;
+        let evictable = resident
+            .iter()
+            .take_while(|epoch| epoch.body.nonce < archived)
+            .count();
+        let excess = resident
+            .len()
+            .saturating_add(incoming)
+            .saturating_sub(limit.get());
+        resident.drain(..excess.min(evictable));
+        Ok(())
     }
 
     pub(super) fn append_verified_epochs(
@@ -1252,4 +1481,13 @@ impl NodeRuntime {
             .expect("block lock poisoned")
             .add_transaction(transaction))
     }
+}
+
+fn resident_epoch(chain: &[Epoch], nonce: Nonce) -> Option<&Epoch> {
+    let first = chain.first()?.body.nonce.value();
+    let offset = nonce.value().checked_sub(first)?;
+    usize::try_from(offset)
+        .ok()
+        .and_then(|index| chain.get(index))
+        .filter(|epoch| epoch.body.nonce == nonce)
 }

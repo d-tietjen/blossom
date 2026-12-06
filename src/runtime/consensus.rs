@@ -1447,12 +1447,25 @@ impl NodeRuntime {
 
     /// Reports whether the verified or durable chain contains `epoch_hash`.
     pub fn contains_epoch_hash(&self, epoch_hash: &HashType) -> bool {
-        let state = self.inner.state.read().expect("state lock poisoned");
-        state
-            .epochchain
-            .epochchain
-            .iter()
-            .any(|epoch| epoch.hash == *epoch_hash)
+        let resident = {
+            let state = self.inner.state.read().expect("state lock poisoned");
+            state
+                .epochchain
+                .epochchain
+                .iter()
+                .any(|epoch| epoch.hash == *epoch_hash)
+        };
+        if resident {
+            return true;
+        }
+        if self.inner.bounded_verified_history.is_none() {
+            return false;
+        }
+        self.inner.verified_epoch_log.as_ref().is_some_and(|log| {
+            log.lock()
+                .expect("verified epoch log lock poisoned")
+                .contains_hash(epoch_hash)
+        })
     }
 
     /// Signs an application block with this node's in-memory key and queues it.

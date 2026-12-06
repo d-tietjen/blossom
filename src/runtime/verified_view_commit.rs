@@ -260,6 +260,13 @@ impl NodeRuntime {
         &self,
         certified: CertifiedViewEpoch,
     ) -> Result<bool> {
+        if self.inner.bounded_verified_history.is_some()
+            && self
+                .epoch_by_nonce(certified.epoch.body.nonce)?
+                .is_some_and(|stored| stored.hash == certified.epoch.hash)
+        {
+            return Ok(false);
+        }
         let mut state = self.inner.state.write().expect("state lock poisoned");
         let parent = self.verified_view_parent(&state, None)?;
         let log = self.inner.verified_epoch_log.as_ref().ok_or_else(|| {
@@ -277,6 +284,7 @@ impl NodeRuntime {
             }
             return Err(error);
         }
+        self.prepare_bounded_epoch_ingress(&mut state, 1)?;
         if self.inner.background_verified_storage.is_none() {
             log.lock()
                 .map_err(|_| BlossomError::Io("verified epoch log lock poisoned".into()))?

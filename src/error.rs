@@ -32,6 +32,10 @@ pub enum BlossomError {
     },
     DuplicateBlock,
     BlockQueueFull,
+    VerifiedArchiveBackpressure {
+        available: usize,
+        requested: usize,
+    },
     ExternalService(String),
     Io(String),
     InvalidFrameSize(usize),
@@ -87,6 +91,13 @@ impl fmt::Display for BlossomError {
             }
             Self::DuplicateBlock => write!(f, "duplicate block for nonce"),
             Self::BlockQueueFull => write!(f, "block queue is full"),
+            Self::VerifiedArchiveBackpressure {
+                available,
+                requested,
+            } => write!(
+                f,
+                "verified archive backpressure: {requested} epochs requested, {available} resident slots available"
+            ),
             Self::ExternalService(message) => write!(f, "external service error: {message}"),
             Self::Io(message) => write!(f, "io error: {message}"),
             Self::InvalidFrameSize(size) => write!(f, "invalid frame size: {size} bytes"),

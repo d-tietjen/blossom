@@ -157,6 +157,7 @@ pub struct RuntimeConfig {
     verified_vote_log_path: Option<PathBuf>,
     verified_epoch_log_path: Option<PathBuf>,
     background_verified_storage: Option<NonZeroU64>,
+    bounded_verified_history: Option<NonZeroUsize>,
     verified_view_log: Option<(PathBuf, std::time::Duration)>,
     confirmed_only_signing: Option<(PathBuf, std::time::Duration, bool)>,
     verified_view_proposal_grace: std::time::Duration,
@@ -186,6 +187,7 @@ impl RuntimeConfig {
             verified_vote_log_path: None,
             verified_epoch_log_path: None,
             background_verified_storage: None,
+            bounded_verified_history: None,
             verified_view_log: None,
             confirmed_only_signing: None,
             verified_view_proposal_grace: std::time::Duration::ZERO,
@@ -297,6 +299,7 @@ impl RuntimeConfig {
             verified_vote_log_path: None,
             verified_epoch_log_path: None,
             background_verified_storage: None,
+            bounded_verified_history: None,
             verified_view_log: None,
             confirmed_only_signing: None,
             verified_view_proposal_grace: std::time::Duration::ZERO,
@@ -347,6 +350,17 @@ impl RuntimeConfig {
     /// The signing window limits how far the signer can advance a reservation.
     pub fn with_background_verified_storage(mut self, window: NonZeroU64) -> Self {
         self.background_verified_storage = Some(window);
+        self
+    }
+
+    /// Retains at most `max_resident_epochs` certified bodies in memory.
+    ///
+    /// Requires confirmed-only background verified storage and at least two
+    /// slots. Older durable epochs remain available through fallible archive
+    /// reads; infallible chain views contain only the resident suffix. Compact
+    /// per-epoch digest and hash metadata remains resident for the full archive.
+    pub fn with_bounded_verified_history(mut self, max_resident_epochs: NonZeroUsize) -> Self {
+        self.bounded_verified_history = Some(max_resident_epochs);
         self
     }
 
@@ -478,6 +492,7 @@ struct RuntimeInner {
     verified_vote_log: Option<Mutex<verified_vote::VerifiedVoteLog>>,
     verified_epoch_log: Option<Mutex<verified_epochs::VerifiedEpochLog>>,
     background_verified_storage: Option<NonZeroU64>,
+    bounded_verified_history: Option<NonZeroUsize>,
     verified_epoch_archive_tx: Option<watch::Sender<Nonce>>,
     verified_views: Option<Mutex<verified_view_consensus::VerifiedViewService>>,
     confirmed_only_signer: Option<ConfirmedOnlySigner>,

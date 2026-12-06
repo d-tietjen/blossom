@@ -197,6 +197,8 @@ impl NodeRuntime {
     /// Returns signed encounter evidence observed in committed or verified
     /// blocks. This is intentionally just evidence; membership decisions should
     /// be derived by a deterministic reducer over committed records.
+    /// With bounded verified history, committed evidence here covers resident
+    /// epochs; use fallible epoch archive reads for older evidence.
     pub fn observed_encounter_records(&self) -> Vec<ObservedEncounterRecord> {
         let state = self.inner.state.read().expect("state lock poisoned");
         let mut records = Vec::new();
@@ -229,6 +231,7 @@ impl NodeRuntime {
     /// This is the read side of [`NodeRuntime::set_application_state`]: peer
     /// bytes arrive in normal consensus blocks rather than through a separate
     /// application message channel.
+    /// With bounded verified history, this scans resident committed epochs.
     pub fn peer_application_states(&self) -> BTreeMap<PubKey, PeerApplicationState> {
         let state = self.inner.state.read().expect("state lock poisoned");
         let self_key = state.self_node.public_key();

@@ -1415,29 +1415,26 @@ impl NodeRuntime {
     }
 
     pub(super) fn ensure_current_header_target(&self, header: &Header) -> Result<()> {
-        let state = self.inner.state.read().expect("state lock poisoned");
-        let latest = state
-            .epochchain
-            .epochchain
-            .last()
-            .ok_or(BlossomError::EmptyEpochChain)?;
-        if !state
-            .epochchain
-            .epochchain
-            .iter()
-            .any(|epoch| epoch.hash == header.last_epoch)
-        {
+        let (latest_hash, expected_nonce) = {
+            let state = self.inner.state.read().expect("state lock poisoned");
+            let latest = state
+                .epochchain
+                .epochchain
+                .last()
+                .ok_or(BlossomError::EmptyEpochChain)?;
+            (latest.hash, latest.body.nonce.new_next())
+        };
+        if header.last_epoch != latest_hash && !self.contains_epoch_hash(&header.last_epoch) {
             return Err(BlossomError::WireProtocol(format!(
                 "unknown consensus epoch {} for group {}",
                 header.last_epoch, self.inner.group_id
             )));
         }
 
-        let expected_nonce = latest.body.nonce.new_next();
-        if header.last_epoch != latest.hash || header.nonce != expected_nonce {
+        if header.last_epoch != latest_hash || header.nonce != expected_nonce {
             return Err(BlossomError::WireProtocol(format!(
                 "stale consensus target {}/{} for group {}; current target is {}/{}",
-                header.last_epoch, header.nonce, self.inner.group_id, latest.hash, expected_nonce
+                header.last_epoch, header.nonce, self.inner.group_id, latest_hash, expected_nonce
             )));
         }
 
