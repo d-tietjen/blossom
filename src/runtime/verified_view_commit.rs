@@ -114,10 +114,7 @@ impl NodeRuntime {
             committee.contains(&block.body.validator)
                 && block.body.nonce == target.nonce
                 && block.body.last_epoch == target.last_epoch
-                && self
-                    .inner
-                    .verified_view_writer_payload_limit
-                    .is_none_or(|limit| block_within_payload_limit(block, limit))
+                && self.check_view_writer_limits(block).is_ok()
         });
         Ok(blocks)
     }
@@ -323,20 +320,32 @@ impl NodeRuntime {
         if blocks.len() > parent.body.verifiers.len() {
             return Err(BlossomError::FailedConsensus);
         }
-        if let Some(limit) = self.inner.verified_view_writer_payload_limit
-            && blocks
-                .values()
-                .any(|block| !block_within_payload_limit(block, limit))
-        {
-            return Err(BlossomError::WireProtocol(format!(
-                "verified view block exceeds the {limit}-byte writer payload limit"
-            )));
+        for block in blocks.values() {
+            self.check_view_writer_limits(block)?;
         }
         verify_candidate_blocks(parent, &blocks)?;
         let mut candidate =
             build_verified_epoch(parent, blocks, self.inner.consensus_node_removal_policy);
         candidate.set_hash();
         Ok(candidate)
+    }
+
+    fn check_view_writer_limits(&self, block: &Block) -> Result<()> {
+        if let Some(limit) = self.inner.verified_view_writer_payload_limit
+            && !block_within_payload_limit(block, limit)
+        {
+            return Err(BlossomError::WireProtocol(format!(
+                "verified view block exceeds the {limit}-byte writer payload limit"
+            )));
+        }
+        if let Some(limit) = self.inner.verified_view_writer_block_byte_limit
+            && !block_within_encoded_limit(block, limit)?
+        {
+            return Err(BlossomError::WireProtocol(format!(
+                "verified view block exceeds the {limit}-byte writer block limit"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -352,6 +361,20 @@ fn block_within_payload_limit(block: &Block, limit: usize) -> bool {
             remaining.checked_sub(payload_len)
         })
         .is_some()
+}
+
+fn block_within_encoded_limit(block: &Block, limit: usize) -> Result<bool> {
+    let remaining = limit.checked_sub(crate::wire::encoded_len(block)?);
+    // Borsh uses the same fixed-size representation tag and payload length
+    // prefix for full and tombstone transactions. Only the payload bytes differ.
+    #[cfg(feature = "filtered-transactions")]
+    let remaining = remaining.and_then(|remaining| {
+        block.body.txs.iter().try_fold(remaining, |remaining, tx| {
+            let committed = usize::try_from(tx.committed_payload_len()).ok()?;
+            remaining.checked_sub(committed.saturating_sub(tx.payload_len()))
+        })
+    });
+    Ok(remaining.is_some())
 }
 
 fn verify_candidate_blocks(parent: &Epoch, blocks: &BTreeMap<HashType, Block>) -> Result<()> {
@@ -442,8 +465,17 @@ mod tests {
     }
 
     #[test]
-    fn verified_view_enforces_writer_payload_limit_on_proposals_and_decisions() {
-        const LIMIT: usize = 8;
+    fn verified_view_enforces_writer_limits_on_proposals_and_decisions() {
+        assert_verified_view_writer_limit(b"efghi", &[], "writer payload limit");
+        assert_verified_view_writer_limit(b"efgh", b"ab", "writer block limit");
+    }
+
+    fn assert_verified_view_writer_limit(
+        extra_writer_payload: &[u8],
+        extra_writer_state: &[u8],
+        error: &str,
+    ) {
+        const PAYLOAD_LIMIT: usize = 8;
         let directory = tempfile::tempdir().unwrap();
         let writers: Vec<_> = (8000..8006)
             .map(|port| NodeIdentity::generate("tcp", "127.0.0.1", port))
@@ -457,11 +489,6 @@ mod tests {
             .find(|writer| writer.public_key() == proposer)
             .unwrap()
             .clone();
-        let mut config =
-            config(directory.path(), identity).with_verified_view_writer_payload_limit(LIMIT);
-        config.genesis = Some(parent.clone());
-        let runtime = NodeRuntime::try_new(config).unwrap();
-
         let blocks: BTreeMap<_, _> = writers
             .iter()
             .enumerate()
@@ -471,15 +498,30 @@ mod tests {
                 block.body.txs = vec![
                     crate::Transaction::new(b"abcd"),
                     crate::Transaction::new(if index == 0 {
-                        &b"efghi"[..]
+                        extra_writer_payload
                     } else {
-                        &b"efgh"[..]
+                        b"efgh"
                     }),
                 ];
+                if index == 0 {
+                    block.set_application_state(extra_writer_state).unwrap();
+                }
                 block.sign_with(&writer.signer().unwrap());
                 (block.hash, block)
             })
             .collect();
+        let legal_block = blocks
+            .values()
+            .find(|block| block.body.validator == writers[1].public_key())
+            .unwrap();
+        // Leave room for the payload-only case to exceed its own limit without
+        // exceeding the block limit. The metadata-only case adds two bytes.
+        let block_limit = crate::wire::encoded_len(legal_block).unwrap() + 1;
+        let mut config = config(directory.path(), identity)
+            .with_verified_view_writer_payload_limit(PAYLOAD_LIMIT)
+            .with_verified_view_writer_block_byte_limit(block_limit);
+        config.genesis = Some(parent.clone());
+        let runtime = NodeRuntime::try_new(config).unwrap();
         {
             let mut state = runtime.inner.state.write().unwrap();
             let quorum = state.get_mut_quorum(&target.last_epoch, target.nonce, 0);
@@ -534,9 +576,40 @@ mod tests {
         };
         assert!(matches!(
             runtime.receive_verified_views(vec![ViewEnvelope::Decision { proof, blocks }]),
-            Err(BlossomError::WireProtocol(message)) if message.contains("writer payload limit")
+            Err(BlossomError::WireProtocol(message)) if message.contains(error)
         ));
         assert_eq!(runtime.epochchain().epochchain.len(), 1);
+    }
+
+    #[test]
+    #[cfg(feature = "filtered-transactions")]
+    fn verified_view_writer_limits_charge_filtered_full_and_tombstone_equally() {
+        let target = crate::Keypair::generate().public;
+        let other = crate::Keypair::generate().public;
+        let data = b"filtered payload";
+        let mut block = Block::default();
+        block.body.txs.push(
+            crate::Transaction::filtered_full(
+                HashType::default(),
+                1,
+                vec![target],
+                data.as_slice(),
+                crate::block::FilteredDeliveryPolicy::Gossip,
+            )
+            .unwrap(),
+        );
+        let tombstone = block.materialize_for(&other);
+        let full_size = crate::wire::encoded_len(&block).unwrap();
+        assert_eq!(
+            crate::wire::encoded_len(&tombstone).unwrap() + data.len(),
+            full_size
+        );
+        for block in [&block, &tombstone] {
+            assert!(block_within_payload_limit(block, data.len()));
+            assert!(!block_within_payload_limit(block, data.len() - 1));
+            assert!(block_within_encoded_limit(block, full_size).unwrap());
+            assert!(!block_within_encoded_limit(block, full_size - 1).unwrap());
+        }
     }
 
     #[test]

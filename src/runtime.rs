@@ -158,6 +158,7 @@ pub struct RuntimeConfig {
     verified_epoch_log_path: Option<PathBuf>,
     verified_view_log: Option<(PathBuf, std::time::Duration)>,
     verified_view_writer_payload_limit: Option<usize>,
+    verified_view_writer_block_byte_limit: Option<usize>,
     membership_lease_watermarks: BTreeMap<MembershipLeaseChallenge, MembershipLeaseWatermark>,
 }
 
@@ -183,6 +184,7 @@ impl RuntimeConfig {
             verified_epoch_log_path: None,
             verified_view_log: None,
             verified_view_writer_payload_limit: None,
+            verified_view_writer_block_byte_limit: None,
             membership_lease_watermarks: BTreeMap::new(),
         }
     }
@@ -290,6 +292,7 @@ impl RuntimeConfig {
             verified_epoch_log_path: None,
             verified_view_log: None,
             verified_view_writer_payload_limit: None,
+            verified_view_writer_block_byte_limit: None,
             membership_lease_watermarks,
         })
     }
@@ -347,6 +350,14 @@ impl RuntimeConfig {
     /// Every validator in the group must use the same limit.
     pub fn with_verified_view_writer_payload_limit(mut self, limit: usize) -> Self {
         self.verified_view_writer_payload_limit = Some(limit);
+        self
+    }
+
+    /// Limits the Borsh-encoded size of each writer's verified-view block.
+    /// Filtered slots count as if their committed payload bytes were present.
+    /// Every validator in the group must use the same limit.
+    pub fn with_verified_view_writer_block_byte_limit(mut self, limit: usize) -> Self {
+        self.verified_view_writer_block_byte_limit = Some(limit);
         self
     }
 
@@ -426,6 +437,7 @@ struct RuntimeInner {
     verified_epoch_log: Option<Mutex<verified_epochs::VerifiedEpochLog>>,
     verified_views: Option<Mutex<verified_view_consensus::VerifiedViewService>>,
     verified_view_writer_payload_limit: Option<usize>,
+    verified_view_writer_block_byte_limit: Option<usize>,
     durable_block_store: Option<DurableBlockStore>,
     trusted_epoch_log: Option<TrustedEpochLog>,
     trusted_transition_lock: Mutex<()>,
