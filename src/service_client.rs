@@ -104,8 +104,8 @@ impl TcpServiceClient {
         self.request_timeout
     }
 
-    /// Routes ordinary requests through one group on a shared multi-group
-    /// listener. Hot dispatch frames remain epoch-routed.
+    /// Scopes requests encoded by this client to one group on a shared listener.
+    /// Scoped requests carry an explicit group envelope, including dispatches.
     pub fn for_group(mut self, group_id: ConsensusGroupId) -> Self {
         self.group_id = Some(group_id);
         self
@@ -117,23 +117,23 @@ impl TcpServiceClient {
     }
 
     pub async fn request(&self, service: &Service, request: &WireRequest) -> Result<WireResponse> {
-        let grouped;
-        let request = if let Some(group_id) = self.group_id {
-            if matches!(request, WireRequest::Group { .. }) {
-                return Err(BlossomError::WireProtocol(
-                    "a group-routed TCP client cannot wrap an already grouped request".to_string(),
-                ));
-            }
-            grouped = WireRequest::Group {
-                group_id,
-                request: Box::new(request.clone()),
-            };
-            &grouped
-        } else {
-            request
-        };
-        let frame = EncodedFrame::encode_wire_request(request)?;
+        let frame = self.encode_request_frame(request)?;
         self.request_frame(service, &frame).await
+    }
+
+    pub(crate) fn encode_request_frame(&self, request: &WireRequest) -> Result<EncodedFrame> {
+        let Some(group_id) = self.group_id else {
+            return EncodedFrame::encode_wire_request(request);
+        };
+        if matches!(request, WireRequest::Group { .. }) {
+            return Err(BlossomError::WireProtocol(
+                "a group-routed TCP client cannot wrap an already grouped request".to_string(),
+            ));
+        }
+        EncodedFrame::encode(&WireRequest::Group {
+            group_id,
+            request: Box::new(request.clone()),
+        })
     }
 
     pub async fn request_frame(

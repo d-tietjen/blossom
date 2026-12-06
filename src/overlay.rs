@@ -291,7 +291,7 @@ pub(crate) async fn broadcast_wire_request_pooled(
     targets: Vec<Service>,
     client: &TcpServiceClient,
 ) -> Result<BroadcastReport> {
-    let frame = EncodedFrame::encode_wire_request(&request)?;
+    let frame = client.encode_request_frame(&request)?;
     let requests = targets.into_iter().map(|service| {
         let client = client.clone();
         let frame = frame.clone();

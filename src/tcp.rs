@@ -700,7 +700,9 @@ impl TcpNode {
         targets: Vec<Service>,
         msg: Msg,
     ) -> Result<BroadcastReport> {
-        let frame = EncodedFrame::encode_wire_request(&WireRequest::Message(msg))?;
+        let frame = self
+            .services
+            .encode_request_frame(&WireRequest::Message(msg))?;
         let requests = targets.into_iter().map(|service| {
             let client = self.services.clone();
             let frame = frame.clone();
