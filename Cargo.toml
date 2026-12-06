@@ -23,7 +23,13 @@ include = [
     "/CONTRIBUTING.md",
     "/SECURITY.md",
     "/LICENSE",
-    "/paper/blossom-v2/**",
+    "/paper/blossom-v2/README.md",
+    "/paper/blossom-v2/SOURCE.SHA256",
+    "/paper/blossom-v2/*.bib",
+    "/paper/blossom-v2/**/*.tex",
+    "/paper/blossom-v2/appendix/lean/*.lean",
+    "/paper/blossom-v2/data/*.csv",
+    "/paper/blossom-v2/images/*.png",
 ]
 
 [lib]

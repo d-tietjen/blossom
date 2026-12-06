@@ -8,7 +8,8 @@
 __pycache__/
 private/
 docs/
-paper/
+/paper/*
+!/paper/blossom-v2/
 
 # Formal verification backend outputs
 _apalache-out/
