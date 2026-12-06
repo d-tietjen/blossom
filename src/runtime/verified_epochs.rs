@@ -11,7 +11,6 @@ const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
 
 pub(super) struct VerifiedEpochLog {
     directory: PathBuf,
-    count: usize,
     tip: Option<HashType>,
     records: Vec<RecordDigest>,
     _exclusive: File,
@@ -161,7 +160,6 @@ impl VerifiedEpochLog {
         }
         let mut log = Self {
             directory,
-            count: recovered.len(),
             tip: recovered.last().map(|epoch| epoch.hash),
             records,
             _exclusive: exclusive,
@@ -188,7 +186,7 @@ impl VerifiedEpochLog {
                 }
             }
             if snapshot.epochchain.len() > recovered.len() {
-                recovered.extend(snapshot.epochchain.into_iter().skip(log.count));
+                recovered.extend(snapshot.epochchain.into_iter().skip(log.count()));
             }
         } else if recovered.is_empty() {
             recovered.push(genesis.clone());
@@ -239,7 +237,7 @@ impl VerifiedEpochLog {
             let state = state.read().expect("state lock poisoned");
             let installed = &state.epochchain.epochchain;
             let parent_index = self
-                .count
+                .count()
                 .checked_sub(1)
                 .ok_or_else(|| storage_error("epoch archive is missing genesis"))?;
             let parent = installed
@@ -250,13 +248,13 @@ impl VerifiedEpochLog {
                     "installed history conflicts with the durable epoch",
                 ));
             }
-            let Some(next) = installed.get(self.count) else {
+            let Some(next) = installed.get(self.count()) else {
                 return Ok(None);
             };
             if next.body.group_id != parent.body.group_id
                 || next.body.last_epoch != parent.hash
                 || next.body.previous_nonce != Some(parent.body.nonce)
-                || next.body.nonce.value() != self.count as u64
+                || next.body.nonce.value() != self.count() as u64
             {
                 return Err(storage_error(
                     "installed epoch does not extend the durable epoch",
@@ -276,7 +274,7 @@ impl VerifiedEpochLog {
         let mut previous = match self.tip {
             Some(tip) => {
                 let previous = epochs
-                    .nth(self.count - 1)
+                    .nth(self.count() - 1)
                     .ok_or_else(|| {
                         storage_error("candidate history ends before the durable epoch")
                     })?
@@ -313,7 +311,6 @@ impl VerifiedEpochLog {
         let record = self.write_epoch(epoch)?;
         self.tip = Some(epoch.hash);
         self.records.push(record);
-        self.count += 1;
         Ok(())
     }
 
@@ -355,7 +352,8 @@ impl VerifiedEpochLog {
                 })?;
                 Ok(RecordDigest {
                     encoded_len,
-                    sha256: sha256.expect("successful serialization produced a digest"),
+                    sha256: sha256
+                        .ok_or_else(|| storage_error("epoch serialization produced no digest"))?,
                 })
             }
             Err(error) => Err(storage_error(error)),
@@ -371,7 +369,7 @@ impl VerifiedEpochLog {
     ) -> Result<DetachedEpochRange> {
         let mut records = Vec::new();
         let mut remaining = byte_budget;
-        if first_index < self.count {
+        if first_index < self.count() {
             for record in self.records[first_index..].iter().take(max_epochs) {
                 // The archive adds a u16 version that the suffix wire body omits.
                 let wire_len = record.encoded_len - std::mem::size_of::<u16>();
@@ -393,7 +391,7 @@ impl VerifiedEpochLog {
     }
 
     pub(super) fn count(&self) -> usize {
-        self.count
+        self.records.len()
     }
 }
 

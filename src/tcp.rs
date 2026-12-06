@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use fast_telemetry::Counter;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::address_book::{Service, ServiceKind};
 #[cfg(feature = "availability-gossip")]
@@ -37,6 +37,37 @@ pub type MultiGroupApplicationHandler =
     Arc<dyn Fn(ConsensusGroupId, ApplicationRequest) -> ApplicationHandlerFuture + Send + Sync>;
 
 static CERTIFIED_SUFFIX_READS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+type CertifiedSuffixPermit = Arc<OwnedSemaphorePermit>;
+
+async fn certified_suffix_capacity(request: &WireRequest) -> Result<Option<CertifiedSuffixPermit>> {
+    let mut request = request;
+    while let WireRequest::Group { request: inner, .. } = request {
+        request = inner;
+    }
+    if !matches!(request, WireRequest::CertifiedEpochSuffix { .. }) {
+        return Ok(None);
+    }
+    let capacity = CERTIFIED_SUFFIX_READS
+        .get_or_init(|| Arc::new(Semaphore::new(4)))
+        .clone();
+    capacity
+        .acquire_owned()
+        .await
+        .map(|permit| Some(Arc::new(permit)))
+        .map_err(|error| {
+            BlossomError::Io(format!("certified epoch suffix capacity closed: {error}"))
+        })
+}
+
+async fn certified_suffix_frame_capacity(
+    request: &WireRequestFrame,
+) -> Result<Option<CertifiedSuffixPermit>> {
+    match request {
+        WireRequestFrame::Request(request) => certified_suffix_capacity(request).await,
+        WireRequestFrame::HotDispatch(_) => Ok(None),
+    }
+}
 
 #[derive(Clone)]
 pub struct TcpNode {
@@ -1102,8 +1133,11 @@ impl TcpNode {
         while let Some(request) =
             with_stream_deadline(deadline, read_wire_request_frame_optional(&mut stream)).await?
         {
+            let permit = certified_suffix_frame_capacity(&request).await?;
             let started = Instant::now();
-            let result = self.handle_request_frame(request).await;
+            let result = self
+                .handle_request_frame_admitted(request, permit.as_ref())
+                .await;
             if let Some(metrics) = &self.metrics {
                 metrics.record_request(started.elapsed().as_nanos(), result.is_ok());
             }
@@ -1111,16 +1145,30 @@ impl TcpNode {
                 Ok(response) => response,
                 Err(err) => WireResponse::Error(err.to_string()),
             };
-            with_stream_deadline(deadline, write_wire_response(&mut stream, &response)).await?;
+            let write_deadline =
+                deadline.or_else(|| permit.as_ref().map(|_| Duration::from_secs(60)));
+            with_stream_deadline(write_deadline, write_wire_response(&mut stream, &response))
+                .await?;
+            drop(permit);
         }
         Ok(())
     }
 
     pub async fn handle_request_frame(&self, request: WireRequestFrame) -> Result<WireResponse> {
+        let permit = certified_suffix_frame_capacity(&request).await?;
+        self.handle_request_frame_admitted(request, permit.as_ref())
+            .await
+    }
+
+    async fn handle_request_frame_admitted(
+        &self,
+        request: WireRequestFrame,
+        permit: Option<&CertifiedSuffixPermit>,
+    ) -> Result<WireResponse> {
         match request {
             WireRequestFrame::Request(request) => {
                 let drives_consensus = request_drives_consensus(&request);
-                let response = self.handle_request(request).await;
+                let response = self.handle_request_admitted(request, permit).await;
                 if drives_consensus && response.is_ok() {
                     self.driver_notify.notify_one();
                 }
@@ -1136,6 +1184,15 @@ impl TcpNode {
     }
 
     pub async fn handle_request(&self, request: WireRequest) -> Result<WireResponse> {
+        let permit = certified_suffix_capacity(&request).await?;
+        self.handle_request_admitted(request, permit.as_ref()).await
+    }
+
+    async fn handle_request_admitted(
+        &self,
+        request: WireRequest,
+        permit: Option<&CertifiedSuffixPermit>,
+    ) -> Result<WireResponse> {
         match request {
             WireRequest::Application(request) => {
                 let handler = self.application_handler.as_ref().ok_or_else(|| {
@@ -1149,9 +1206,9 @@ impl TcpNode {
                 if group_id != self.runtime.group_id() {
                     return Err(unknown_group(group_id));
                 }
-                handle_runtime_request(&self.runtime, &self.services, *request).await
+                handle_runtime_request(&self.runtime, &self.services, *request, permit).await
             }
-            request => handle_runtime_request(&self.runtime, &self.services, request).await,
+            request => handle_runtime_request(&self.runtime, &self.services, request, permit).await,
         }
     }
 }
@@ -1327,18 +1384,39 @@ impl TcpMultiGroupNode {
     pub async fn handle_connection(&self, mut stream: TcpStream) -> Result<()> {
         configure_tcp_stream(&stream)?;
         while let Some(request) = read_wire_request_frame_optional(&mut stream).await? {
-            let response = match self.handle_request_frame(request).await {
+            let permit = certified_suffix_frame_capacity(&request).await?;
+            let response = match self
+                .handle_request_frame_admitted(request, permit.as_ref())
+                .await
+            {
                 Ok(response) => response,
                 Err(err) => WireResponse::Error(err.to_string()),
             };
-            write_wire_response(&mut stream, &response).await?;
+            with_stream_deadline(
+                permit.as_ref().map(|_| Duration::from_secs(60)),
+                write_wire_response(&mut stream, &response),
+            )
+            .await?;
+            drop(permit);
         }
         Ok(())
     }
 
     pub async fn handle_request_frame(&self, request: WireRequestFrame) -> Result<WireResponse> {
+        let permit = certified_suffix_frame_capacity(&request).await?;
+        self.handle_request_frame_admitted(request, permit.as_ref())
+            .await
+    }
+
+    async fn handle_request_frame_admitted(
+        &self,
+        request: WireRequestFrame,
+        permit: Option<&CertifiedSuffixPermit>,
+    ) -> Result<WireResponse> {
         match request {
-            WireRequestFrame::Request(request) => self.handle_request(request).await,
+            WireRequestFrame::Request(request) => {
+                self.handle_request_admitted(request, permit).await
+            }
             WireRequestFrame::HotDispatch(dispatch) => {
                 let runtime = self
                     .runtime
@@ -1352,6 +1430,15 @@ impl TcpMultiGroupNode {
     }
 
     pub async fn handle_request(&self, request: WireRequest) -> Result<WireResponse> {
+        let permit = certified_suffix_capacity(&request).await?;
+        self.handle_request_admitted(request, permit.as_ref()).await
+    }
+
+    async fn handle_request_admitted(
+        &self,
+        request: WireRequest,
+        permit: Option<&CertifiedSuffixPermit>,
+    ) -> Result<WireResponse> {
         match request {
             WireRequest::Group { group_id, request } => {
                 let runtime = self
@@ -1368,7 +1455,9 @@ impl TcpMultiGroupNode {
                         })?;
                         Ok(WireResponse::Application(handler(group_id, request).await?))
                     }
-                    request => handle_runtime_request(&runtime, &self.services, request).await,
+                    request => {
+                        handle_runtime_request(&runtime, &self.services, request, permit).await
+                    }
                 }
             }
             WireRequest::Application(request) => {
@@ -1383,7 +1472,7 @@ impl TcpMultiGroupNode {
             }
             request => {
                 let runtime = self.runtime.root_runtime();
-                handle_runtime_request(&runtime, &self.services, request).await
+                handle_runtime_request(&runtime, &self.services, request, permit).await
             }
         }
     }
@@ -1393,6 +1482,7 @@ async fn handle_runtime_request(
     runtime: &NodeRuntime,
     services: &TcpServiceClient,
     request: WireRequest,
+    permit: Option<&CertifiedSuffixPermit>,
 ) -> Result<WireResponse> {
     match request {
         WireRequest::Health => Ok(WireResponse::Health(NodeHealth::new(
@@ -1445,11 +1535,8 @@ async fn handle_runtime_request(
             anchor_nonce,
             max_epochs,
         } => {
-            let capacity = CERTIFIED_SUFFIX_READS
-                .get_or_init(|| Arc::new(Semaphore::new(4)))
-                .clone();
-            let permit = capacity.acquire_owned().await.map_err(|error| {
-                BlossomError::Io(format!("certified epoch suffix capacity closed: {error}"))
+            let permit = permit.cloned().ok_or_else(|| {
+                BlossomError::Io("certified epoch suffix capacity was not acquired".into())
             })?;
             let runtime = runtime.clone();
             let suffix = tokio::task::spawn_blocking(move || {
