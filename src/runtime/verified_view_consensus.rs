@@ -540,14 +540,34 @@ impl VerifiedViewConsensus {
         blocks: Blocks,
     ) -> Result<()> {
         if let Some(decided) = &self.decided {
+            if decided.proof().vote.epoch != proof.vote.epoch
+                || runtime.next_epoch_target()? != proof.vote.epoch
+            {
+                return Err(BlossomError::InvalidEpochNonce);
+            }
             return if decided.proof().vote.candidate == proof.vote.candidate {
                 Ok(())
             } else {
                 Err(BlossomError::FailedConsensus)
             };
         }
-        check_decision_transport(&proof, &blocks)?;
-        let candidate = self.candidate(runtime, &proof.vote, blocks)?;
+        let candidate = if blocks.is_empty() {
+            let candidate = self
+                .proposal
+                .as_ref()
+                .map(|proposal| &proposal.candidate)
+                .filter(|candidate| candidate.hash() == proof.vote.candidate)
+                .ok_or_else(|| {
+                    BlossomError::WireProtocol(
+                        "verified view decision requires candidate blocks".into(),
+                    )
+                })?;
+            check_decision_transport(&proof, candidate.blocks())?;
+            candidate.clone()
+        } else {
+            check_decision_transport(&proof, &blocks)?;
+            self.candidate(runtime, &proof.vote, blocks)?
+        };
         self.seal_decision(runtime, proof, candidate)
     }
 
@@ -766,6 +786,102 @@ mod tests {
     use super::*;
     use crate::verified_view::ViewVotePhase;
     use crate::wire::EncodedFrame;
+
+    #[test]
+    fn compact_verified_view_decision_requires_a_matching_validated_candidate() {
+        let directory = tempfile::tempdir().unwrap();
+        let identity = NodeIdentity::generate("tcp", "127.0.0.1", 8080);
+        let signer = identity.signer().unwrap();
+        let runtime = NodeRuntime::try_new(
+            RuntimeConfig::new(identity)
+                .with_verified_vote_log_path(directory.path().join("vote.borsh"))
+                .with_verified_epoch_log_path(directory.path().join("epochs"))
+                .with_verified_view_log(
+                    directory.path().join("view.borsh"),
+                    Duration::from_secs(5),
+                ),
+        )
+        .unwrap();
+        let target = runtime.next_epoch_target().unwrap();
+        let mut block = Block::empty_with_nonce(target.nonce);
+        block.body.last_epoch = target.last_epoch;
+        block
+            .body
+            .txs
+            .push(crate::Transaction::new(b"decision reference"));
+        block.sign_with(&signer);
+        let blocks = BTreeMap::from([(block.hash, block)]);
+        let candidate = runtime
+            .verified_view_candidate(&target, blocks.clone())
+            .unwrap();
+        let vote = ViewVote {
+            epoch: target,
+            view: 0,
+            candidate: candidate.hash(),
+        };
+        let proof_for = |vote: ViewVote| ViewQuorum {
+            signatures: BTreeMap::from([(
+                signer.public_key(),
+                vote.sign(ViewVotePhase::Commit, &signer),
+            )]),
+            vote,
+        };
+        let proof = proof_for(vote.clone());
+        let expect_missing = |proof| {
+            assert!(matches!(
+                runtime.receive_verified_views(vec![ViewEnvelope::Decision {
+                    proof,
+                    blocks: Blocks::new(),
+                }]),
+                Err(BlossomError::WireProtocol(message)) if message == "verified view decision requires candidate blocks"
+            ));
+        };
+        expect_missing(proof.clone());
+        let proposal = ViewProposal::sign(vote.clone(), blocks.clone(), None, &signer).unwrap();
+        runtime
+            .receive_verified_views(vec![ViewEnvelope::Proposal(proposal)])
+            .unwrap();
+        expect_missing(proof_for(ViewVote {
+            candidate: HashType::hash(b"different candidate"),
+            ..vote
+        }));
+
+        let mut corrupted = blocks;
+        corrupted.values_mut().next().unwrap().signature = Signature::default();
+        assert!(
+            runtime
+                .receive_verified_views(vec![ViewEnvelope::Decision {
+                    proof: proof.clone(),
+                    blocks: corrupted,
+                }])
+                .is_err()
+        );
+
+        let compact = ViewEnvelope::Decision {
+            proof: proof.clone(),
+            blocks: Blocks::new(),
+        };
+        runtime
+            .receive_verified_views(vec![compact.clone()])
+            .unwrap();
+        runtime.receive_verified_views(vec![compact]).unwrap();
+        let mut unauthenticated = proof;
+        unauthenticated.signatures.clear();
+        assert!(
+            runtime
+                .receive_verified_views(vec![ViewEnvelope::Decision {
+                    proof: unauthenticated,
+                    blocks: Blocks::new(),
+                }])
+                .is_err()
+        );
+
+        runtime.tick_verified_views().unwrap();
+        assert_eq!(
+            runtime.epochchain().epochchain.last().unwrap().hash,
+            candidate.hash()
+        );
+    }
 
     #[test]
     fn proposal_grace_waits_only_for_a_fresh_partial_writer_quorum() {

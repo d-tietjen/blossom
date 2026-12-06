@@ -58,7 +58,8 @@ pub enum ViewEnvelope {
     Decision {
         /// Commit votes over the same epoch, view, and candidate hash.
         proof: ViewQuorum,
-        /// Blocks to validate against the candidate committed by the proof.
+        /// Blocks to validate against the proof. An empty map refers to a
+        /// matching candidate already validated by the receiver.
         blocks: BTreeMap<HashType, Block>,
     },
     /// A portable epoch share produced after the runtime verifies a decision.
