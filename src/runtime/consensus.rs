@@ -176,6 +176,40 @@ impl NodeRuntime {
             .round)
     }
 
+    /// Inspect the same certified target the driver used to check local work.
+    /// Epoch announcements trigger catch-up independently of signing authority.
+    pub(crate) fn has_peer_consensus_work_for_target(&self, target: &EpochTarget) -> Result<bool> {
+        self.ensure_consensus_mode("inspect peer consensus work")?;
+        let state = self.inner.state.read().expect("state lock poisoned");
+        let head = state
+            .epochchain
+            .epochchain
+            .last()
+            .ok_or(BlossomError::EmptyEpochChain)?;
+        if target.group_id != self.inner.group_id
+            || target.last_epoch != head.hash
+            || target.nonce != head.body.nonce.new_next()
+        {
+            return Ok(false);
+        }
+        let round_has_work = state
+            .get_consensus(&target.last_epoch, target.nonce)
+            .and_then(|consensus| consensus.quorum.get(&consensus.round))
+            .is_some_and(|quorum| {
+                !quorum.received_dispatches.is_empty()
+                    || !quorum.pending_dispatches.is_empty()
+                    || !quorum.trusted_confirmations.confirmations.is_empty()
+                    || !quorum.verifications.verifications.is_empty()
+                    || !quorum.proposals.proposals.is_empty()
+                    || !quorum.commit_senders.is_empty()
+            });
+        let self_key = state.self_node.public_key();
+        Ok(round_has_work
+            || state
+                .prefill_dispatches(&target.last_epoch, target.nonce)
+                .is_some_and(|records| records.keys().any(|sender| *sender != self_key)))
+    }
+
     /// Reports whether this node already seeded its prefill dispatch.
     pub fn has_local_prefill_dispatch(&self) -> Result<bool> {
         self.ensure_consensus_mode("check local prefill dispatch")?;
@@ -203,11 +237,24 @@ impl NodeRuntime {
         broadcast_wire_request_pooled(request, targets, &self.inner.network_client).await
     }
 
-    /// Builds and broadcasts this node's next prefill dispatch.
-    pub async fn broadcast_prefill_dispatch(&self) -> Result<PrefillDispatchBroadcastReport> {
+    async fn broadcast_prefill_dispatch_for_target(
+        &self,
+        required_target: Option<&EpochTarget>,
+    ) -> Result<Option<PrefillDispatchBroadcastReport>> {
         let mut plan = self.prefill_dispatch_plan()?;
         let target = plan.target.clone();
+        if required_target.is_some_and(|required| required != &target) {
+            return Ok(None);
+        }
         let (dispatch, pending_recipients) = {
+            let _production = self
+                .inner
+                .dispatch_production_lock
+                .lock()
+                .expect("dispatch production lock poisoned");
+            if self.next_epoch_target()? != target {
+                return Ok(None);
+            }
             let retry = self
                 .inner
                 .prefill_dispatch_retry
@@ -222,7 +269,7 @@ impl NodeRuntime {
             match retry {
                 Some(retry) => (retry.dispatch, retry.pending_recipients),
                 None => {
-                    let dispatch = self.dispatch_local_block(0)?;
+                    let dispatch = self.dispatch_local_block_locked(0, target.clone())?;
                     {
                         let mut state = self.inner.state.write().expect("state lock poisoned");
                         state.record_prefill_dispatch(&dispatch)?;
@@ -283,21 +330,43 @@ impl NodeRuntime {
             }
         }
 
-        Ok(PrefillDispatchBroadcastReport {
+        Ok(Some(PrefillDispatchBroadcastReport {
             plan,
             dispatch,
             broadcast,
-        })
+        }))
+    }
+
+    /// Builds and broadcasts this node's next prefill dispatch.
+    pub async fn broadcast_prefill_dispatch(&self) -> Result<PrefillDispatchBroadcastReport> {
+        loop {
+            if let Some(report) = self.broadcast_prefill_dispatch_for_target(None).await? {
+                return Ok(report);
+            }
+            tokio::task::yield_now().await;
+        }
     }
 
     /// Broadcasts prefill state only when the runtime has work to send.
     pub async fn try_broadcast_prefill_dispatch(
         &self,
     ) -> Result<Option<PrefillDispatchBroadcastReport>> {
+        let target = self.next_epoch_target()?;
+        self.try_broadcast_prefill_dispatch_for_target(&target)
+            .await
+    }
+
+    pub(crate) async fn try_broadcast_prefill_dispatch_for_target(
+        &self,
+        required_target: &EpochTarget,
+    ) -> Result<Option<PrefillDispatchBroadcastReport>> {
         if self.quorum_round_count()? <= 1 {
             return Ok(None);
         }
         let target = self.next_epoch_target()?;
+        if &target != required_target {
+            return Ok(None);
+        }
         let retry_complete = self
             .inner
             .prefill_dispatch_retry
@@ -312,7 +381,8 @@ impl NodeRuntime {
         if retry_complete {
             return Ok(None);
         }
-        self.broadcast_prefill_dispatch().await.map(Some)
+        self.broadcast_prefill_dispatch_for_target(Some(required_target))
+            .await
     }
 
     /// Seeds buffered prefill dispatches into the specified active round.
@@ -1570,6 +1640,38 @@ impl NodeRuntime {
                     .local_blocks
                     .write()
                     .expect("block lock poisoned");
+                // Catch-up can leave stale queued blocks in front of open work.
+                local_blocks.discard_stale_heads(target.nonce);
+                // Prefill/round zero seals this epoch's own block exactly
+                // once. Requests arriving during later rounds stay queued
+                // for the next epoch rather than being discarded when the
+                // original own block is already present in the aggregate.
+                if round == 0
+                    && local_blocks.is_empty()
+                    && !local_blocks.build_block.body.txs.is_empty()
+                {
+                    local_blocks.close_block_with(target.last_epoch, target.nonce, |block| {
+                        if self.inner.trust_mode.is_trusted() {
+                            block.seal_unsigned(self_node.public_key());
+                        } else {
+                            block.sign_with(
+                                self.inner
+                                    .signer
+                                    .as_ref()
+                                    .ok_or(BlossomError::MissingSecretKey)?,
+                            );
+                        }
+                        Ok(())
+                    })?;
+                }
+                // Persist before removing a queued candidate. A transient
+                // storage error must leave the exact sealed block available
+                // for the request-driven retry, not replace it with emptiness.
+                if let Some(block) = local_blocks.block_deque.front()
+                    && block.body.nonce == target.nonce
+                {
+                    self.persist_block_if_configured(block)?;
+                }
                 let maybe_block = local_blocks.dequeue_block(
                     block_service.as_ref().map(|service| service.public_key),
                     target.last_epoch,
@@ -1609,6 +1711,7 @@ impl NodeRuntime {
                 _ => {}
             }
 
+            let was_queued = maybe_block.is_some();
             let block = match maybe_block {
                 Some(block) => block,
                 None => self.empty_block(
@@ -1621,7 +1724,9 @@ impl NodeRuntime {
             };
             #[cfg(feature = "availability-gossip")]
             self.store_filtered_payloads_from_block(&block)?;
-            self.persist_block_if_configured(&block)?;
+            if !was_queued {
+                self.persist_block_if_configured(&block)?;
+            }
 
             let mut blocks = if round > 0 {
                 let mut state = self.inner.state.write().expect("state lock poisoned");

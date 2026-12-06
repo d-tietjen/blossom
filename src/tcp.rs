@@ -96,7 +96,7 @@ pub struct ConsensusDriverConfig {
     /// share. Trusted consensus may still opt out.
     pub drive_prefill: bool,
     pub drive_dispatch: bool,
-    /// Do not initiate an epoch until this node has a locally submitted block.
+    /// Do not initiate an epoch without local work or peer protocol work for that target.
     ///
     /// This is useful for request-driven deployments and benchmarks that must
     /// not create empty epochs while idle. The compatibility default remains
@@ -298,7 +298,7 @@ impl TcpNode {
 
     pub async fn run_consensus_driver(self, config: ConsensusDriverConfig) -> Result<()> {
         let mut interval = tokio::time::interval(config.interval);
-        let mut active_nonce = None;
+        let mut active_target = None;
         interval.tick().await;
         loop {
             if config.event_driven {
@@ -309,24 +309,28 @@ impl TcpNode {
             } else {
                 interval.tick().await;
             }
-            let drive = if config.require_local_pending_block {
+            let result = if config.require_local_pending_block {
                 let status = self.runtime.status()?;
-                if active_nonce.is_some_and(|nonce| nonce != status.next_nonce) {
-                    active_nonce = None;
+                let observed_target = EpochTarget {
+                    group_id: status.group_id,
+                    last_epoch: status.last_epoch,
+                    nonce: status.next_nonce,
+                };
+                if active_target.as_ref() != Some(&observed_target) {
+                    let has_work = status.pending_blocks != 0
+                        || self
+                            .runtime
+                            .has_peer_consensus_work_for_target(&observed_target)?;
+                    active_target = has_work.then_some(observed_target);
                 }
-                if active_nonce.is_none() && status.pending_blocks != 0 {
-                    active_nonce = Some(status.next_nonce);
+                match &active_target {
+                    Some(target) => self.drive_consensus_once_for_target(&config, target).await,
+                    None => self.drive_epoch_dissemination_once().await,
                 }
-                active_nonce.is_some()
             } else {
-                true
+                self.drive_consensus_once(&config).await
             };
-            let tick = if drive {
-                self.drive_consensus_once(&config).await.map(|_| ())
-            } else {
-                self.runtime.retry_verified_epoch_publication()
-            };
-            if let Err(error) = tick {
+            if let Err(error) = result {
                 if config.continue_after_error {
                     self.runtime.emit_telemetry_failure(
                         "service",
@@ -346,34 +350,36 @@ impl TcpNode {
         &self,
         config: &ConsensusDriverConfig,
     ) -> Result<ConsensusDriverTick> {
-        self.drive_consensus(config, None).await
+        let drive_target = self.runtime.next_epoch_target()?;
+        self.drive_consensus_once_for_target(config, &drive_target)
+            .await
     }
 
-    /// Runs a consensus tick for the target used to prepare a local block.
-    /// A stale target returns an empty tick, and dispatch remains bound to the
-    /// requested target if the certified head advances during the tick.
+    /// Runs one consensus tick for the target used to prepare a local block.
     pub async fn drive_consensus_for_target(
         &self,
         config: &ConsensusDriverConfig,
         target: &EpochTarget,
     ) -> Result<ConsensusDriverTick> {
-        self.drive_consensus(config, Some(target)).await
+        self.drive_consensus_once_for_target(config, target).await
     }
 
-    async fn drive_consensus(
+    /// Drives one consensus tick only for the target selected by the caller.
+    ///
+    /// Autonomous and manually scheduled drivers bind their pending-work
+    /// authority before yielding so a delayed tick cannot resume on a later
+    /// epoch that has not crossed its application admission barrier.
+    pub async fn drive_consensus_once_for_target(
         &self,
         config: &ConsensusDriverConfig,
-        required_target: Option<&EpochTarget>,
+        drive_target: &EpochTarget,
     ) -> Result<ConsensusDriverTick> {
         let mut tick = ConsensusDriverTick::default();
-        if let Some(target) = required_target
-            && self.runtime.next_epoch_target()? != *target
-        {
+        if self.runtime.next_epoch_target()? != *drive_target {
             return Ok(tick);
         }
         self.runtime.retry_verified_epoch_publication()?;
-        let drive_target = self.runtime.next_epoch_target()?;
-        if required_target.is_some_and(|target| *target != drive_target) {
+        if self.runtime.next_epoch_target()? != *drive_target {
             return Ok(tick);
         }
         let catch_up_peers = self.runtime.epoch_started_catch_up_services()?;
@@ -403,7 +409,7 @@ impl TcpNode {
             );
             tick.epoch_started_broadcasts += 1;
         }
-        if self.runtime.next_epoch_target()? != drive_target {
+        if self.runtime.next_epoch_target()? != *drive_target {
             return Ok(tick);
         }
         let drive_prefill = config.drive_prefill
@@ -412,17 +418,20 @@ impl TcpNode {
             && config.max_round > 0
             && self
                 .runtime
-                .try_broadcast_prefill_dispatch()
+                .try_broadcast_prefill_dispatch_for_target(drive_target)
                 .await?
                 .is_some()
         {
             tick.prefill_broadcasts += 1;
         }
 
+        if self.runtime.next_epoch_target()? != *drive_target {
+            return Ok(tick);
+        }
         if drive_prefill && config.max_round > 0 && !self.runtime.try_activate_prefill_round()? {
             return Ok(tick);
         }
-        if self.runtime.next_epoch_target()? != drive_target {
+        if self.runtime.next_epoch_target()? != *drive_target {
             return Ok(tick);
         }
 
@@ -444,7 +453,7 @@ impl TcpNode {
             _ => None,
         };
         let allow_omissions = grace
-            .map(|grace| grace.elapsed(&drive_target))
+            .map(|grace| grace.elapsed(drive_target))
             .transpose()?
             .unwrap_or(false);
         for message in self.runtime.drain_buffered_current_round_messages()? {
@@ -453,7 +462,7 @@ impl TcpNode {
         if config.drive_dispatch
             && let Some(dispatch) = self
                 .runtime
-                .try_produce_dispatch_for_target(round, Some(&drive_target))?
+                .try_produce_dispatch_for_target(round, Some(drive_target))?
         {
             let blocks_hash = dispatch.body.blocks_hash;
             let report = self
@@ -468,12 +477,12 @@ impl TcpNode {
             }
             tick.dispatch_broadcasts += 1;
         }
-        if self.runtime.next_epoch_target()? != drive_target {
+        if self.runtime.next_epoch_target()? != *drive_target {
             return Ok(tick);
         }
         if self.runtime.uses_verified_views() {
             let targets = self.runtime.round_consensus_services(round)?;
-            let requests = self.runtime.tick_verified_views()?;
+            let requests = self.runtime.tick_verified_views_for_target(drive_target)?;
             self.broadcast_verified_views(targets, requests).await?;
             return Ok(tick);
         }
@@ -491,7 +500,7 @@ impl TcpNode {
             }
             tick.trusted_acknowledgement_broadcasts += 1;
         }
-        if self.runtime.next_epoch_target()? != drive_target {
+        if self.runtime.next_epoch_target()? != *drive_target {
             return Ok(tick);
         }
         if let Some(verification) = self
@@ -517,7 +526,7 @@ impl TcpNode {
                     .complete_trusted_verification(round, blocks_hash)?;
             }
         }
-        if self.runtime.next_epoch_target()? != drive_target {
+        if self.runtime.next_epoch_target()? != *drive_target {
             return Ok(tick);
         }
         if self.runtime.trust_mode().is_trusted() {
@@ -550,7 +559,7 @@ impl TcpNode {
             }
             tick.proposal_broadcasts += 1;
         }
-        if self.runtime.next_epoch_target()? != drive_target {
+        if self.runtime.next_epoch_target()? != *drive_target {
             return Ok(tick);
         }
         if let Some(proposal) = self.runtime.try_produce_false_proposal(round)? {
@@ -563,7 +572,7 @@ impl TcpNode {
             }
             tick.proposal_broadcasts += 1;
         }
-        if self.runtime.next_epoch_target()? != drive_target {
+        if self.runtime.next_epoch_target()? != *drive_target {
             return Ok(tick);
         }
         let finality_collectors = if self.runtime.is_final_consensus_round(round)? {
@@ -595,6 +604,7 @@ impl TcpNode {
     /// requested epoch so it can disseminate the certificate without starting
     /// another epoch.
     pub async fn drive_epoch_dissemination_once(&self) -> Result<ConsensusDriverTick> {
+        self.runtime.retry_verified_epoch_publication()?;
         let mut tick = ConsensusDriverTick::default();
         let catch_up_peers = self.runtime.epoch_started_catch_up_services()?;
         if !catch_up_peers.is_empty() {
@@ -631,20 +641,33 @@ impl TcpNode {
     /// Manual protocol harnesses use this before ordinary round dispatch so a
     /// writer's queued block cannot be consumed twice.
     pub async fn drive_prefill_stage_once(&self, max_round: u8) -> Result<ConsensusDriverTick> {
+        let drive_target = self.runtime.next_epoch_target()?;
+        self.drive_prefill_stage_once_for_target(max_round, &drive_target)
+            .await
+    }
+
+    /// Drives verified v2 prefill only for the target selected by the caller.
+    ///
+    /// Cluster-wide manual drivers bind the target before spawning work so a
+    /// delayed task cannot emit an empty prefill for the following epoch.
+    pub async fn drive_prefill_stage_once_for_target(
+        &self,
+        max_round: u8,
+        drive_target: &EpochTarget,
+    ) -> Result<ConsensusDriverTick> {
         let mut tick = ConsensusDriverTick::default();
         if self.runtime.trust_mode().is_trusted() || max_round == 0 {
             return Ok(tick);
         }
-        let drive_target = self.runtime.next_epoch_target()?;
         if self
             .runtime
-            .try_broadcast_prefill_dispatch()
+            .try_broadcast_prefill_dispatch_for_target(drive_target)
             .await?
             .is_some()
         {
             tick.prefill_broadcasts = 1;
         }
-        if self.runtime.next_epoch_target()? != drive_target {
+        if self.runtime.next_epoch_target()? != *drive_target {
             return Ok(tick);
         }
         self.runtime.try_activate_prefill_round()?;

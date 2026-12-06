@@ -18,7 +18,15 @@ impl NodeRuntime {
         self.inner.verified_views.is_some()
     }
 
+    #[cfg(test)]
     pub(crate) fn tick_verified_views(&self) -> Result<Vec<WireRequest>> {
+        self.tick_verified_views_for_target(&self.next_epoch_target()?)
+    }
+
+    pub(crate) fn tick_verified_views_for_target(
+        &self,
+        target: &EpochTarget,
+    ) -> Result<Vec<WireRequest>> {
         let state = self
             .inner
             .verified_views
@@ -28,7 +36,7 @@ impl NodeRuntime {
             .lock()
             .map_err(view_lock_error)?
             .consensus(self)?
-            .tick(self)?;
+            .tick(self, target)?;
         split_view_requests(outgoing, view_payload_limit())
     }
 
@@ -240,10 +248,14 @@ impl VerifiedViewConsensus {
         Ok(())
     }
 
-    pub(super) fn tick(&mut self, runtime: &NodeRuntime) -> Result<Vec<ViewEnvelope>> {
+    pub(super) fn tick(
+        &mut self,
+        runtime: &NodeRuntime,
+        target: &EpochTarget,
+    ) -> Result<Vec<ViewEnvelope>> {
         self.sync(runtime)?;
         let mut outgoing = Vec::new();
-        if !runtime.epoch_signing_permitted(&self.target) {
+        if target != &self.target || !runtime.epoch_signing_permitted(&self.target) {
             return Ok(outgoing);
         }
         if self.decided.is_some() {
@@ -1013,12 +1025,12 @@ mod tests {
             assert_eq!(consensus.deadline, unchanged);
         }
         let commit_started = Instant::now();
-        consensus.tick(&runtime).unwrap();
+        consensus.tick(&runtime, &vote.epoch).unwrap();
         assert!(consensus.log.local_commit().unwrap().is_some());
         assert!(consensus.deadline >= commit_started + timeout);
         assert!(consensus.deadline < unchanged);
         consensus.deadline = unchanged;
-        consensus.tick(&runtime).unwrap();
+        consensus.tick(&runtime, &vote.epoch).unwrap();
         assert_eq!(consensus.deadline, unchanged);
 
         drop(consensus);
@@ -1034,7 +1046,7 @@ mod tests {
         recovered.sync(&runtime).unwrap();
         assert_eq!(recovered.deadline, stalled);
         let change_started = Instant::now();
-        recovered.tick(&runtime).unwrap();
+        recovered.tick(&runtime, &vote.epoch).unwrap();
         assert_eq!(recovered.log.current_view().unwrap(), 1);
         assert!(recovered.deadline >= change_started + timeout * 2);
     }

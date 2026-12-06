@@ -244,10 +244,11 @@ where
         None => return Vec::new(),
     };
 
+    // A partial first-level group is one complete quorum. Applying the
+    // higher-level stride calculation here would select only each node's
+    // own position when the membership is smaller than the branching factor.
     if node_map.len() <= quorum_size.get() {
-        let mut quorum = (0..node_map.len())
-            .filter_map(|index| node_map.get_key_from_index(index).copied())
-            .collect::<Vec<_>>();
+        let mut quorum = node_map.keys().copied().collect::<Vec<_>>();
         quorum.sort_unstable();
         return vec![quorum];
     }
@@ -563,6 +564,42 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_first_level_quorum_contains_every_validator() {
+        for count in 1..=6 {
+            let nodes = (0..count).map(key).collect::<BTreeSet<_>>();
+            for self_key in &nodes {
+                for shuffle in [false, true] {
+                    let quorums = select_quorums(
+                        nodes.iter().copied(),
+                        self_key,
+                        HashType::default(),
+                        shuffle,
+                    );
+                    assert_eq!(quorums.len(), 1);
+                    assert_eq!(quorums[0].iter().copied().collect::<BTreeSet<_>>(), nodes);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn seven_validator_remainder_preserves_one_round_topology() {
+        let nodes = (0..7).map(key).collect::<Vec<_>>();
+        assert_eq!(find_round_number(nodes.len()), (6, 1));
+        for self_key in &nodes {
+            for shuffle in [false, true] {
+                let quorums = select_quorums(
+                    nodes.iter().copied(),
+                    self_key,
+                    HashType::default(),
+                    shuffle,
+                );
+                assert_eq!(quorums.as_slice(), std::slice::from_ref(&nodes));
+            }
+        }
+    }
 
     fn key(index: u8) -> PubKey {
         PubKey([index; 32])
