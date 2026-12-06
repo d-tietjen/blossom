@@ -359,7 +359,7 @@ pub fn verify_batch(
 }
 
 #[cfg(feature = "post-quantum")]
-fn ml_dsa_verification_pool() -> Option<&'static rayon::ThreadPool> {
+pub(crate) fn ml_dsa_verification_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {
         let workers = std::thread::available_parallelism()

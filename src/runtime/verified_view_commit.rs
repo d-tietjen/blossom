@@ -1,5 +1,8 @@
 //! Bridge from verified view decisions to portable, durable Blossom finality.
 
+#[cfg(feature = "post-quantum")]
+use rayon::prelude::*;
+
 use super::*;
 use crate::state::build_verified_epoch;
 use crate::verified_view::{ViewQuorum, ViewVote, view_quorum_size};
@@ -316,31 +319,77 @@ impl NodeRuntime {
         if blocks.len() > parent.body.verifiers.len() {
             return Err(BlossomError::FailedConsensus);
         }
-        let expected_nonce = parent.body.nonce.new_next();
-        let mut writers = BTreeSet::new();
-        for (hash, block) in &blocks {
-            if block.body.last_epoch != parent.hash {
-                return Err(BlossomError::InvalidBlockLastEpoch);
-            }
-            if block.body.nonce != expected_nonce {
-                return Err(BlossomError::InvalidBlockNonce {
-                    expected: expected_nonce,
-                    actual: block.body.nonce,
-                });
-            }
-            if !parent.body.verifiers.contains_key(&block.body.validator) {
-                return Err(BlossomError::UnknownSender);
-            }
-            if !writers.insert(block.body.validator) {
-                return Err(BlossomError::DuplicateBlock);
-            }
-            block.verify_integrity_with_hash(*hash)?;
-        }
+        verify_candidate_blocks(parent, &blocks)?;
         let mut candidate =
             build_verified_epoch(parent, blocks, self.inner.consensus_node_removal_policy);
         candidate.set_hash();
         Ok(candidate)
     }
+}
+
+fn verify_candidate_blocks(parent: &Epoch, blocks: &BTreeMap<HashType, Block>) -> Result<()> {
+    let expected_nonce = parent.body.nonce.new_next();
+    let mut writers = BTreeSet::new();
+    let mut checks = blocks.iter().map(|(hash, block)| {
+        let context = if block.body.last_epoch != parent.hash {
+            Err(BlossomError::InvalidBlockLastEpoch)
+        } else if block.body.nonce != expected_nonce {
+            Err(BlossomError::InvalidBlockNonce {
+                expected: expected_nonce,
+                actual: block.body.nonce,
+            })
+        } else if !parent.body.verifiers.contains_key(&block.body.validator) {
+            Err(BlossomError::UnknownSender)
+        } else if !writers.insert(block.body.validator) {
+            Err(BlossomError::DuplicateBlock)
+        } else {
+            Ok(())
+        };
+        (hash, block, context)
+    });
+    let verify = |(hash, block, context): (&HashType, &Block, Result<()>)| {
+        context?;
+        block.verify_integrity_with_hash(*hash)
+    };
+
+    #[cfg(feature = "post-quantum")]
+    if has_parallel_block_work(blocks)
+        && let Some(pool) = crate::crypto::ml_dsa_verification_pool()
+    {
+        // Collect structural results in block order so an earlier integrity
+        // failure still takes precedence over a later structural failure.
+        let ordered = checks.collect::<Vec<_>>();
+        return pool
+            .install(|| {
+                ordered
+                    .into_par_iter()
+                    .find_map_first(|input| verify(input).err())
+            })
+            .map_or(Ok(()), Err);
+    }
+
+    checks.try_for_each(verify)
+}
+
+#[cfg(feature = "post-quantum")]
+const PARALLEL_VIEW_BLOCK_PAYLOAD_BYTES: usize = 256 * 1024;
+
+#[cfg(feature = "post-quantum")]
+fn has_parallel_block_work(blocks: &BTreeMap<HashType, Block>) -> bool {
+    blocks
+        .values()
+        .filter(|block| {
+            block
+                .body
+                .txs
+                .iter()
+                .map(crate::Transaction::payload_len)
+                .fold(0, usize::saturating_add)
+                >= PARALLEL_VIEW_BLOCK_PAYLOAD_BYTES
+        })
+        .take(2)
+        .count()
+        == 2
 }
 
 fn view_target(parent: &Epoch) -> EpochTarget {
@@ -362,6 +411,36 @@ mod tests {
             .with_verified_vote_log_path(directory.join("vote.borsh"))
             .with_verified_epoch_log_path(directory.join("epochs"))
             .with_verified_view_log(directory.join("view.borsh"), Duration::from_secs(60))
+    }
+
+    #[test]
+    #[cfg(feature = "post-quantum")]
+    fn large_verified_view_blocks_report_integrity_and_context_errors_in_block_order() {
+        let keys = [crate::Keypair::generate(), crate::Keypair::generate()];
+        let parent = genesis_epoch(
+            keys.iter()
+                .map(|key| NodeIdentity::new(key.public, None, "tcp", "127.0.0.1", 8080, false)),
+        );
+        let blocks = keys.iter().map(|key| {
+            let mut block = Block::empty_with_nonce(parent.body.nonce.new_next());
+            block.body.last_epoch = parent.hash;
+            block.body.txs.push(crate::Transaction::new(
+                vec![0; PARALLEL_VIEW_BLOCK_PAYLOAD_BYTES],
+            ));
+            block.sign_with(&key.signer());
+            (block.hash, block)
+        });
+        let mut blocks = blocks.collect::<BTreeMap<_, _>>();
+        assert!(has_parallel_block_work(&blocks));
+        verify_candidate_blocks(&parent, &blocks).unwrap();
+
+        let mut ordered = blocks.iter_mut();
+        let (hash, first) = ordered.next().unwrap();
+        first.signature = Signature::default();
+        let first_error = first.verify_integrity_with_hash(*hash).unwrap_err();
+        let (_, second) = ordered.next().unwrap();
+        second.body.nonce = second.body.nonce.new_next();
+        assert_eq!(verify_candidate_blocks(&parent, &blocks), Err(first_error));
     }
 
     #[test]
