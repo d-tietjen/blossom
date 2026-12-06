@@ -26,7 +26,6 @@ verification/creusot/thresholds/.why3find/
 *.log
 *.out
 *.pdf
-!Blossom-Consensus-Protocol-v2-Whitepaper.pdf
 *.run.xml
 *.synctex*
 *.toc

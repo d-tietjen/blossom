@@ -23,7 +23,7 @@ include = [
     "/CONTRIBUTING.md",
     "/SECURITY.md",
     "/LICENSE",
-    "/Blossom-Consensus-Protocol-v2-Whitepaper.pdf",
+    "/paper/blossom-v2/**",
 ]
 
 [lib]
