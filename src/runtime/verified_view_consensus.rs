@@ -479,7 +479,10 @@ impl VerifiedViewConsensus {
             return true;
         }
         let started = *self.partial_writers_since.get_or_insert(now);
-        now.saturating_duration_since(started) >= self.proposal_grace
+        // If a quorum arrived too late to finish the wait in this view,
+        // propose it now instead of forcing an otherwise avoidable view change.
+        self.deadline.saturating_duration_since(started) <= self.proposal_grace
+            || now.saturating_duration_since(started) >= self.proposal_grace
     }
 
     fn accept_proposal(&mut self, runtime: &NodeRuntime, proposal: ViewProposal) -> Result<()> {
@@ -793,7 +796,12 @@ mod tests {
         assert_eq!(consensus.deadline, deadline);
 
         consensus.clear_votes();
+        let late_quorum = deadline - grace / 2;
+        assert!(consensus.proposal_writers_ready(5, false, late_quorum));
+
+        consensus.clear_votes();
         let next_view = first_quorum + grace + Duration::from_secs(2);
+        consensus.deadline = next_view + Duration::from_secs(2);
         assert!(!consensus.proposal_writers_ready(5, false, next_view));
         assert_eq!(consensus.partial_writers_since, Some(next_view));
         consensus.proposal_grace = Duration::ZERO;
