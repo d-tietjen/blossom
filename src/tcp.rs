@@ -920,18 +920,31 @@ impl TcpNode {
 
         // A Decision acknowledgement means the receiver sealed that decision
         // before replying. If it rejects a later portable retry, send both again.
-        let (decision_acks, portable_receipts) = tokio::try_join!(
-            self.broadcast_verified_view_decision(
-                full_targets,
-                compact,
-                portable.clone(),
-                requests
-            ),
-            self.broadcast_verified_view_frames(
-                portable_targets,
-                [WireRequest::VerifiedViews(vec![portable])]
-            ),
-        )?;
+        let (decision_acks, portable_receipts) = if full_targets.is_empty()
+            && !portable_targets.is_empty()
+            && self.runtime.next_epoch_target()? == key.0
+        {
+            let Some(receipts) = self
+                .retry_acknowledged_portable(&key, portable_targets, portable)
+                .await?
+            else {
+                return Ok(());
+            };
+            (Vec::new(), receipts)
+        } else {
+            tokio::try_join!(
+                self.broadcast_verified_view_decision(
+                    full_targets,
+                    compact,
+                    portable.clone(),
+                    requests
+                ),
+                self.broadcast_verified_view_frames(
+                    portable_targets,
+                    [WireRequest::VerifiedViews(vec![portable])]
+                ),
+            )?
+        };
         let mut delivery = self
             .verified_decision_delivery
             .lock()
@@ -944,6 +957,43 @@ impl TcpNode {
                 .collect();
         }
         Ok(())
+    }
+
+    async fn retry_acknowledged_portable(
+        &self,
+        (target, candidate): &(EpochTarget, HashType),
+        peers: Vec<Service>,
+        portable: ViewEnvelope,
+    ) -> Result<Option<VerifiedViewReceipts>> {
+        let mut quorum = self.runtime.subscribe_verified_portable_quorum()?;
+        let mut head = self.runtime.subscribe_epoch_commits();
+        let resend = self
+            .broadcast_verified_view_frames(peers, [WireRequest::VerifiedViews(vec![portable])]);
+        tokio::pin!(resend);
+        loop {
+            let installed = self
+                .runtime
+                .try_finish_verified_portable(target, *candidate);
+            if matches!(&installed, Ok(true)) || self.runtime.next_epoch_target()? != *target {
+                // Every peer already acknowledged this exact decision and share.
+                // The durable head can advance even if publication fails. Drop
+                // the redundant retry and report that error so the driver can retry publication.
+                return installed.map(|_| None);
+            }
+            if let Err(error) = installed {
+                // The head is still live. Leave the in-flight retry on its normal deadline.
+                let _ = resend.await;
+                return Err(error);
+            }
+            let closed = tokio::select! {
+                receipts = &mut resend => return receipts.map(Some),
+                changed = quorum.changed() => changed.is_err(),
+                changed = head.changed() => changed.is_err(),
+            };
+            if closed {
+                return resend.await.map(Some);
+            }
+        }
     }
 
     async fn broadcast_verified_view_decision(

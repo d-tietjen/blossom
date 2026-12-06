@@ -13,6 +13,8 @@ use crate::wire::{
 use verified_view_commit::{DurableViewDecision, ValidatedViewCandidate};
 use verified_view_log::VerifiedViewLog;
 
+type PortableQuorum = (EpochTarget, HashType);
+
 impl NodeRuntime {
     pub(crate) fn uses_verified_views(&self) -> bool {
         self.inner.verified_views.is_some()
@@ -53,6 +55,56 @@ impl NodeRuntime {
         split_view_requests(outgoing, view_payload_limit())
     }
 
+    pub(crate) fn subscribe_verified_portable_quorum(
+        &self,
+    ) -> Result<watch::Receiver<Option<PortableQuorum>>> {
+        let service = self
+            .inner
+            .verified_views
+            .as_ref()
+            .ok_or_else(view_disabled)?;
+        Ok(service
+            .lock()
+            .map_err(view_lock_error)?
+            .portable_quorum
+            .subscribe())
+    }
+
+    pub(crate) fn try_finish_verified_portable(
+        &self,
+        target: &EpochTarget,
+        candidate: HashType,
+    ) -> Result<bool> {
+        let service = self
+            .inner
+            .verified_views
+            .as_ref()
+            .ok_or_else(view_disabled)?;
+        let service = service.lock().map_err(view_lock_error)?;
+        if !self.can_sign_epoch_target(target)? {
+            return Ok(false);
+        }
+        let Some(consensus) = service
+            .consensus
+            .as_ref()
+            .filter(|state| &state.target == target)
+        else {
+            return Ok(false);
+        };
+        let Some(decision) = consensus
+            .portable_decision_with_quorum()
+            .filter(|decision| decision.proof().vote.candidate == candidate)
+        else {
+            return Ok(false);
+        };
+        match consensus.install_portable_certificate(self, decision) {
+            Err(BlossomError::InvalidEpochNonce) if self.next_epoch_target()? != *target => {
+                Ok(false)
+            }
+            result => result,
+        }
+    }
+
     pub(crate) fn receive_verified_views(&self, envelopes: Vec<ViewEnvelope>) -> Result<()> {
         if envelopes.is_empty() || envelopes.len() > 6 {
             return Err(BlossomError::WireProtocol(
@@ -65,9 +117,23 @@ impl NodeRuntime {
             .as_ref()
             .ok_or_else(view_disabled)?;
         let mut state = state.lock().map_err(view_lock_error)?;
+        let portable_quorum = state.portable_quorum.clone();
         let state = state.consensus(self)?;
         for envelope in envelopes {
+            let portable = matches!(&envelope, ViewEnvelope::Portable { .. });
             state.receive(self, envelope)?;
+            if portable && let Some(decision) = state.portable_decision_with_quorum() {
+                let vote = &decision.proof().vote;
+                portable_quorum.send_if_modified(|ready| {
+                    if ready.as_ref().is_some_and(|(epoch, candidate)| {
+                        epoch == &vote.epoch && *candidate == vote.candidate
+                    }) {
+                        return false;
+                    }
+                    *ready = Some((vote.epoch.clone(), vote.candidate));
+                    true
+                });
+            }
         }
         Ok(())
     }
@@ -79,6 +145,7 @@ pub(super) struct VerifiedViewService {
     proposal_grace: Duration,
     consensus: Option<VerifiedViewConsensus>,
     scanned_target: Option<EpochTarget>,
+    portable_quorum: watch::Sender<Option<PortableQuorum>>,
 }
 
 impl VerifiedViewService {
@@ -89,6 +156,7 @@ impl VerifiedViewService {
             proposal_grace,
             consensus: None,
             scanned_target: None,
+            portable_quorum: watch::channel(None).0,
         }
     }
 
@@ -663,11 +731,25 @@ impl VerifiedViewConsensus {
             epoch: self.target.clone(),
             commit,
         });
-        if self.portable.len() >= view_quorum_size(self.committee.len()) {
-            let certified = runtime.verified_view_certificate(decision, &self.portable)?;
-            runtime.install_verified_view_epoch(certified)?;
+        if let Some(decision) = self.portable_decision_with_quorum() {
+            self.install_portable_certificate(runtime, decision)?;
         }
         Ok(())
+    }
+
+    fn portable_decision_with_quorum(&self) -> Option<&DurableViewDecision> {
+        self.decided
+            .as_ref()
+            .filter(|_| self.portable.len() >= view_quorum_size(self.committee.len()))
+    }
+
+    fn install_portable_certificate(
+        &self,
+        runtime: &NodeRuntime,
+        decision: &DurableViewDecision,
+    ) -> Result<bool> {
+        let certified = runtime.verified_view_certificate(decision, &self.portable)?;
+        runtime.install_verified_view_epoch(certified)
     }
 
     fn candidate(

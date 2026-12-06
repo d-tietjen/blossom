@@ -226,6 +226,200 @@ async fn verified_decision_delivery_uses_proof_first_and_falls_back_on_rejection
 }
 
 #[tokio::test]
+async fn portable_retry_yields_to_a_durable_quorum_while_a_peer_holds_its_ack() {
+    use crate::verified_view::{ViewQuorum, ViewVote, ViewVotePhase, view_quorum_size};
+
+    let keys: Vec<_> = (0..6).map(|_| Keypair::generate()).collect();
+    let identities: Vec<_> = keys
+        .iter()
+        .enumerate()
+        .map(|(index, key)| {
+            NodeIdentity::new(
+                key.public,
+                Some(key.secret.clone()),
+                "tcp",
+                "127.0.0.1",
+                8080 + index as u16,
+                false,
+            )
+        })
+        .collect();
+    let genesis = genesis_epoch(identities.iter().cloned());
+    // Use durable signing journals to exercise the decision acknowledgement across TCP.
+    let runtime = |identity: NodeIdentity, directory: &std::path::Path| {
+        let mut config = RuntimeConfig::new(identity)
+            .with_verified_epoch_log_path(directory.join("epochs"))
+            .with_verified_vote_log_path(directory.join("votes.borsh"))
+            .with_verified_view_log(directory.join("views.borsh"), Duration::from_secs(60));
+        config.genesis = Some(genesis.clone());
+        NodeRuntime::try_new(config).unwrap()
+    };
+    let sender_dir = tempfile::tempdir().unwrap();
+    let receiver_dir = tempfile::tempdir().unwrap();
+    let mut sender = TcpNode::new(runtime(identities[0].clone(), sender_dir.path()));
+    sender.services = sender
+        .services
+        .with_request_timeout(Duration::from_secs(30))
+        .unwrap();
+    let receiver = TcpNode::new(runtime(identities[5].clone(), receiver_dir.path()));
+    let target = sender.runtime.next_epoch_target().unwrap();
+    let needed = view_quorum_size(keys.len());
+    assert_eq!(needed, 4);
+    let blocks: BTreeMap<_, _> = keys[..needed]
+        .iter()
+        .map(|key| {
+            let mut block = Block::empty_with_nonce(target.nonce);
+            block.body.last_epoch = target.last_epoch;
+            block.body.txs.push(Transaction::new(b"retained quorum"));
+            block.sign_with(&key.signer());
+            (block.hash, block)
+        })
+        .collect();
+    let mut epoch =
+        crate::state::build_verified_epoch(&genesis, blocks.clone(), Default::default());
+    epoch.set_hash();
+    let vote = ViewVote {
+        epoch: target.clone(),
+        view: 0,
+        candidate: epoch.hash,
+    };
+    let proof = ViewQuorum {
+        signatures: keys[..needed]
+            .iter()
+            .map(|key| (key.public, vote.sign(ViewVotePhase::Commit, &key.signer())))
+            .collect(),
+        vote,
+    };
+    sender
+        .handle_request(WireRequest::VerifiedViews(vec![ViewEnvelope::Decision {
+            proof,
+            blocks,
+        }]))
+        .await
+        .unwrap();
+    let requests = sender.runtime.tick_verified_views().unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service = Service::new(
+        ServiceKind::Consensus,
+        keys[5].public,
+        "tcp",
+        "127.0.0.1",
+        listener.local_addr().unwrap().port(),
+    );
+    let (seen, seen_retry) = tokio::sync::oneshot::channel();
+    let slow_peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        for compact in [true, false] {
+            let request = crate::wire::read_wire_request(&mut stream).await.unwrap();
+            let result = receiver.handle_request(request).await;
+            let response = if compact {
+                let error = result.unwrap_err();
+                assert!(error.to_string().contains("requires candidate blocks"));
+                WireResponse::Error(error.to_string())
+            } else {
+                assert!(matches!(result, Ok(WireResponse::Ok)));
+                WireResponse::Ok
+            };
+            write_wire_response(&mut stream, &response).await.unwrap();
+        }
+        let request = crate::wire::read_wire_request(&mut stream).await.unwrap();
+        assert!(matches!(
+            &request,
+            WireRequest::VerifiedViews(messages)
+                if matches!(messages.as_slice(), [ViewEnvelope::Portable { .. }])
+        ));
+        assert!(matches!(
+            receiver.handle_request(request).await,
+            Ok(WireResponse::Ok)
+        ));
+        seen.send(()).unwrap();
+        assert!(
+            read_wire_request_frame_optional(&mut stream)
+                .await
+                .unwrap()
+                .is_none(),
+            "cancelling a framed retry must close the pending connection"
+        );
+    });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        sender.broadcast_verified_views(vec![service.clone()], requests.clone()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let retry = sender.broadcast_verified_views(vec![service], requests);
+    tokio::pin!(retry);
+    tokio::select! {
+        result = &mut retry => panic!("retry finished before the peer held its ACK: {result:?}"),
+        seen = tokio::time::timeout(Duration::from_secs(5), seen_retry) => seen.unwrap().unwrap(),
+    }
+
+    let portable = |key: &Keypair, target: &EpochTarget| {
+        let body = crate::blossom::CommitBody {
+            consensus: true,
+            signature_tree_insert: None,
+            epoch_hash: Some(epoch.hash),
+            epoch_signature: Some(key.signer().sign(epoch.hash.as_ref())),
+        };
+        let header = signed_test_header(key, target, 0, MSGKey::Commit, &body);
+        WireRequest::VerifiedViews(vec![ViewEnvelope::Portable {
+            epoch: target.clone(),
+            commit: crate::blossom::Commit { header, body },
+        }])
+    };
+    for index in [1, 1, 2] {
+        assert!(matches!(
+            sender.handle_request(portable(&keys[index], &target)).await,
+            Ok(WireResponse::Ok)
+        ));
+    }
+    let stale = EpochTarget {
+        last_epoch: HashType::default(),
+        ..target.clone()
+    };
+    assert!(matches!(
+        sender.handle_request(portable(&keys[3], &stale)).await,
+        Err(BlossomError::InvalidEpochNonce)
+    ));
+    tokio::select! {
+        biased;
+        result = &mut retry => panic!("retry finished below quorum: {result:?}"),
+        _ = tokio::task::yield_now() => {}
+    }
+    assert_eq!(sender.runtime.next_epoch_target().unwrap(), target);
+
+    assert!(matches!(
+        sender.handle_request(portable(&keys[3], &target)).await,
+        Ok(WireResponse::Ok)
+    ));
+    tokio::time::timeout(Duration::from_secs(5), &mut retry)
+        .await
+        .expect("portable quorum must unblock the driver before the request deadline")
+        .unwrap();
+    let committed = sender.runtime.epochchain().epochchain.pop().unwrap();
+    assert_eq!(committed.hash, epoch.hash);
+    assert_eq!(committed.signatures.len(), needed);
+    assert_eq!(
+        *sender.runtime.subscribe_epoch_commits().borrow(),
+        target.nonce
+    );
+    let record = sender_dir
+        .path()
+        .join("epochs")
+        .join(format!("{:020}.epoch", target.nonce.value()));
+    assert_eq!(
+        std::fs::read(record).unwrap(),
+        borsh::to_vec(&(1u16, committed)).unwrap()
+    );
+    tokio::time::timeout(Duration::from_secs(5), slow_peer)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn handle_request_returns_health_and_errors() {
     let (node, keypair) = tcp_node();
 
