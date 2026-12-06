@@ -1,9 +1,9 @@
 \section{Lean Proof Sources}\label{appendix:lean-proofs}
 
 This appendix embeds the three Lean modules from the Blossom quorum audit,
-the confirmed-only signing reservation model, and the checked cargo-anneal
-specification, generated claim, and proof. Lean~4.28.0-rc1 checked the three
-quorum-audit modules on Adam. The reported key theorem dependencies use
+models of the signing reservation and planned restart, and the checked
+cargo-anneal specification, generated claim, and proof. Lean~4.28.0-rc1
+checked the standalone modules on Adam. The reported theorem dependencies use
 \texttt{propext} and \texttt{Quot.sound} where needed. The table records the
 SHA-256 digests of the exact standalone Lean source files.
 
@@ -12,7 +12,8 @@ SHA-256 digests of the exact standalone Lean source files.
 QuorumStructure.lean & c86ca7b4000d2a4ca3a2f40b36e01946429de012ba61a50e7b3acbd4d358c0c0 \\
 ConsensusSafety.lean & c1e13b1ca8134f9955fdcc9fb938cbf792d4a05fe081e030fcdd1607a5102696 \\
 TopologyRoundSafety.lean & f7540dbeb8aa68251793cb93134e1e549f71e93cf348b2934e382e14e42e2aeb \\
-ArchiveSigningReservation.lean & f9b837e9f04afe2fcf699db56980081dd7d5bbd5b70326213b5b62ea927061b5
+ArchiveSigningReservation.lean & f9b837e9f04afe2fcf699db56980081dd7d5bbd5b70326213b5b62ea927061b5 \\
+PlannedRestartDrain.lean & 079505b2db70d009c43fe93e9884116e8d30aa8991578225cfa4c9fa1db65dac
 \end{tabular}
 \endgroup
 
@@ -99,6 +100,43 @@ includes a case where all six restarting signers remain fenced pending a
 certified continuation.
 
 \LeanSourceFile{appendix/lean/ArchiveSigningReservation.lean}
+
+\subsection{Planned restart at a shared drain ceiling}
+\label{appendix:planned-restart-drain}
+
+\path{PlannedRestartDrain.lean} models the draining branch of Blossom's
+\path{confirmed_signing_renewal_cap} at
+\texttt{3e04948b61689bbd96230ec8991842e9495c4fbd}. Let $R$ be the current
+reservation, $C$ the agreed ceiling, $K$ the committed nonce, $A$ the
+durable archive watermark, and $W$ the signing window. While eligible to
+renew below the ceiling, the next reservation is
+\[
+  R' = \max\bigl(R,\min(C,\min(K,A)+W)\bigr).
+\]
+The runtime keeps $R$ when it is already at the ceiling or renewal is
+fenced after restart. The model assumes the nonce addition is representable,
+so the Rust saturation leaves the sum unchanged. A successful renewal keeps
+$R \leq R' \leq C$ when $R \leq C$. With an unfenced signer and sufficient
+credit $C \leq \min(K,A)+W$, the next reservation reaches $C$.
+
+An Eroica \path{ready_to_stop} report at
+\texttt{6686a128a496d5946cd399c6a4aaaa2df96c055f} checks that the reservation,
+certified head, durable archive watermark and applied ledger are all at $C$.
+It also requires equal applied and certified hashes and an aggregate state
+root. The model assumes all six observations apply to the agreed chain and
+maintenance operation and that each signer retains its durable marker and
+drain ceiling through reopen. Reopen puts the lower fence at $C$, and every
+subsequent drain renewal keeps the upper fence at $C$. Since signing requires
+both $C < \mathit{nonce}$ and $\mathit{nonce} \leq C$, every reopened signer
+stays fenced while the drain remains active.
+
+The refinement requires consistent readiness observations, authenticated
+certificates, and durable marker replacement before the new cap is exposed.
+Operator coordination, storage atomicity, consensus agreement, and the
+availability of progress or certificates remain separate obligations.
+Explicit resume ends the modeled sequence of drain renewals.
+
+\LeanSourceFile{appendix/lean/PlannedRestartDrain.lean}
 
 \subsection{Captured Rust threshold proof with cargo-anneal}
 
