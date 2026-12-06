@@ -134,21 +134,20 @@ impl RuntimeSnapshotV1 {
             .ok_or(BlossomError::EmptyEpochChain)?;
         let owns_runtime = match self.mode {
             RuntimeMode::Consensus => latest.body.verifiers.contains_key(&self.self_public_key),
-            RuntimeMode::Overlay => {
-                latest
-                    .body
-                    .members
-                    .get(&self.self_public_key)
-                    .is_some_and(|member| {
-                        [
-                            crate::MemberCapability::Client,
-                            crate::MemberCapability::Relay,
-                            crate::MemberCapability::Validator,
-                        ]
-                        .into_iter()
-                        .any(|capability| member.is_active_with(capability))
-                    })
-            }
+            RuntimeMode::Overlay => latest
+                .body
+                .members
+                .get(&self.self_public_key)
+                .filter(|member| member.public_key() == self.self_public_key)
+                .is_some_and(|member| {
+                    [
+                        crate::MemberCapability::Client,
+                        crate::MemberCapability::Relay,
+                        crate::MemberCapability::Validator,
+                    ]
+                    .into_iter()
+                    .any(|capability| member.is_active_with(capability))
+                }),
         };
         if !owns_runtime {
             return Err(BlossomError::WireProtocol(

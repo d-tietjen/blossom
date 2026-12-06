@@ -1004,6 +1004,45 @@ fn overlay_member_snapshot_recovers_client_and_relay_without_inheriting_a_lease(
 }
 
 #[test]
+fn overlay_member_snapshot_rejects_mismatched_member_identity() {
+    for capability in [
+        crate::MemberCapability::Client,
+        crate::MemberCapability::Relay,
+    ] {
+        let (runtime, local) = overlay_snapshot_runtime(capability);
+        let mut snapshot = runtime.snapshot().expect("fixture snapshot");
+        snapshot.validate_for_node(&local).expect("valid member");
+
+        let genesis = snapshot
+            .epochchain
+            .epochchain
+            .first_mut()
+            .expect("fixture genesis");
+        let other = NodeIdentity::generate("tcp", "127.0.0.1", 8082).public_only();
+        let mut members = serde_json::to_value(&genesis.body.members).expect("encode members");
+        members["records"][local.public_key().to_string().as_str()]["identity"] =
+            serde_json::to_value(&other).expect("encode member identity");
+        genesis.body.members = serde_json::from_value(members).expect("decode members");
+        genesis.set_hash();
+        crate::state::validate_genesis_anchor(genesis, snapshot.group_id)
+            .expect("genesis remains valid");
+        let record = genesis
+            .body
+            .members
+            .get(&local.public_key())
+            .expect("entry under runtime key");
+        assert_eq!(record.public_key(), other.public_key());
+        assert!(record.is_active_with(capability));
+        assert_eq!(
+            snapshot.validate_for_node(&local),
+            Err(BlossomError::WireProtocol(
+                "snapshot self public key does not own the configured runtime mode".into()
+            ))
+        );
+    }
+}
+
+#[test]
 fn overlay_member_snapshot_refuses_absent_suspended_revoked_and_invalid_history() {
     for capability in [
         crate::MemberCapability::Client,
