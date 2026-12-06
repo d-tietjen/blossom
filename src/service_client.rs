@@ -16,12 +16,11 @@ use crate::availability::{
 use crate::block::Block;
 use crate::error::{BlossomError, Result};
 use crate::group::ConsensusGroupId;
-use crate::messages::Msg;
 use crate::nonce::Nonce;
 use crate::tcp::{DEFAULT_TCP_REQUEST_TIMEOUT, TcpConnection};
 use crate::wire::{
     ApplicationRequest, ApplicationResponse, EncodedFrame, NodePing, NodePong, WireRequest,
-    WireResponse, hot_wire_codec_enabled,
+    WireResponse,
 };
 
 const CONNECT_ATTEMPTS: usize = 4;
@@ -105,8 +104,8 @@ impl TcpServiceClient {
         self.request_timeout
     }
 
-    /// Routes ordinary requests through one group on a shared multi-group
-    /// listener. Hot dispatch frames remain epoch-routed.
+    /// Scopes requests encoded by this client to one group on a shared listener.
+    /// Scoped requests carry an explicit group envelope, including dispatches.
     pub fn for_group(mut self, group_id: ConsensusGroupId) -> Self {
         self.group_id = Some(group_id);
         self
@@ -130,14 +129,6 @@ impl TcpServiceClient {
             return Err(BlossomError::WireProtocol(
                 "a group-routed TCP client cannot wrap an already grouped request".to_string(),
             ));
-        }
-        // The shared listener routes an actual hot Dispatch by its parent epoch.
-        // Ordinary frames, including Dispatch fallback, carry the explicit group.
-        if matches!(request, WireRequest::Message(Msg::Dispatch(_)))
-            && hot_wire_codec_enabled()
-            && let Some(frame) = EncodedFrame::encode_hot_wire_request(request)?
-        {
-            return Ok(frame);
         }
         EncodedFrame::encode(&WireRequest::Group {
             group_id,

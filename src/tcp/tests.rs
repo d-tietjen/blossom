@@ -572,27 +572,31 @@ async fn group_scoped_service_client_uses_one_multi_group_listener() {
             if pong.group_id == subnet_id && pong.nonce == 92)
     ));
 
-    // Membership admissions require the ordinary codec even when hot wire is enabled.
     let target = sender.next_epoch_target().unwrap();
-    let joiner = Keypair::generate();
-    let joiner_service = Service::new(
-        ServiceKind::Consensus,
-        joiner.public,
-        "tcp",
-        "127.0.0.1",
-        9100,
+    let dispatch = Msg::Dispatch(sender.dispatch_local_block(0).unwrap());
+    let request = WireRequest::Message(dispatch.clone());
+    assert!(
+        EncodedFrame::encode_hot_wire_request(&request)
+            .unwrap()
+            .is_some()
     );
-    let admission = crate::NodeAdmission::signed_for_consensus_service(
-        joiner_service,
-        target.last_epoch,
-        target.nonce,
-        &joiner.signer(),
-    )
-    .unwrap();
-    sender.stage_node_admission(admission).unwrap();
-    let dispatch = sender.dispatch_local_block(0).unwrap();
+
+    // Both scopes share the connection. The subnet's valid dispatch must fail in the root scope.
+    let response = client
+        .clone()
+        .for_group(ConsensusGroupId::root())
+        .request(&service, &request)
+        .await
+        .unwrap();
+    assert!(matches!(&response, WireResponse::Error(_)), "{response:?}");
+    assert!(
+        !receiver
+            .has_peer_consensus_work_for_target(&target)
+            .unwrap()
+    );
+
     let report = TcpNode::with_services(sender, client)
-        .broadcast_message_to(vec![service], Msg::Dispatch(dispatch))
+        .broadcast_message_to(vec![service], dispatch)
         .await
         .unwrap();
     assert_eq!(report.accepted(), 1, "{:?}", report.receipts);
