@@ -68,6 +68,54 @@ impl NodeRuntime {
     ///
     /// Returns `true` when at least one new epoch was installed.
     pub fn catch_up_certified_suffix(&self, suffix: CertifiedEpochSuffix) -> Result<bool> {
+        self.install_certified_suffix(suffix, false)
+    }
+
+    /// Imports the next certified epoch from an operator-managed archive.
+    ///
+    /// The runtime must have a durable verified epoch log. The archive uses the
+    /// same numbered records as that log. Returns `false` when the next record
+    /// is absent or the local chain advances before the epoch can be installed.
+    pub fn catch_up_archived_epoch(&self, directory: &Path) -> Result<bool> {
+        if self.inner.verified_epoch_log.is_none() {
+            return Err(BlossomError::InvalidConfiguration(
+                "archived epoch catch-up requires a durable verified epoch log".into(),
+            ));
+        }
+        let (anchor_hash, anchor_nonce) = {
+            let state = self.inner.state.read().expect("state lock poisoned");
+            let anchor = state
+                .epochchain
+                .epochchain
+                .last()
+                .ok_or(BlossomError::EmptyEpochChain)?;
+            (anchor.hash, anchor.body.nonce)
+        };
+        let next_nonce = anchor_nonce
+            .value()
+            .checked_add(1)
+            .map(Nonce::new)
+            .ok_or(BlossomError::InvalidEpochNonce)?;
+        let Some(epoch) = verified_epochs::read_archived_epoch(directory, next_nonce)? else {
+            return Ok(false);
+        };
+        self.install_certified_suffix(
+            CertifiedEpochSuffix {
+                version: CERTIFIED_EPOCH_SUFFIX_VERSION,
+                group_id: self.inner.group_id,
+                anchor_hash,
+                anchor_nonce,
+                epochs: vec![epoch],
+            },
+            true,
+        )
+    }
+
+    fn install_certified_suffix(
+        &self,
+        suffix: CertifiedEpochSuffix,
+        skip_expired_anchor: bool,
+    ) -> Result<bool> {
         if self.inner.trust_mode != TrustMode::Verified {
             return Err(BlossomError::InvalidConfiguration(
                 "certified epoch catch-up requires verified consensus mode".to_string(),
@@ -81,6 +129,9 @@ impl NodeRuntime {
             .cloned()
             .ok_or(BlossomError::EmptyEpochChain)?;
         if suffix.anchor_hash != local_tip.hash || suffix.anchor_nonce != local_tip.body.nonce {
+            if skip_expired_anchor && local_tip.body.nonce > suffix.anchor_nonce {
+                return Ok(false);
+            }
             return Err(BlossomError::InvalidEpochNonce);
         }
         suffix.validate_from(&local_tip, self.inner.consensus_node_removal_policy)?;
