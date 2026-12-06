@@ -17,7 +17,7 @@ struct ConfirmedOnlyIdentity {
 #[derive(Clone, Copy)]
 enum ConfirmedOnlyMarker {
     Synchronous,
-    Reserved(Nonce),
+    Reserved(ConfirmedSigningWindowStatus),
 }
 
 struct ConfirmedOnlyActivation {
@@ -34,7 +34,48 @@ pub(super) struct ConfirmedSigningReservation {
     identity: ConfirmedOnlyIdentity,
     window: NonZeroU64,
     reserved_through: AtomicU64,
-    writer: Mutex<()>,
+    writer: Mutex<ConfirmedSigningWriter>,
+}
+
+struct ConfirmedSigningWriter {
+    current: ConfirmedSigningWindowStatus,
+    pending: Option<ConfirmedSigningWindowStatus>,
+}
+
+impl ConfirmedSigningReservation {
+    fn stored_status(&self) -> Result<ConfirmedSigningWindowStatus> {
+        match read_confirmed_only_marker(&self.path, &self.identity)? {
+            Some(ConfirmedOnlyMarker::Reserved(stored)) => Ok(stored),
+            _ => Err(activation_error("signing reservation marker is missing")),
+        }
+    }
+
+    // The writer lock serializes marker replacement, publication, and ceilings.
+    fn persist_status(
+        &self,
+        writer: &mut ConfirmedSigningWriter,
+        status: ConfirmedSigningWindowStatus,
+    ) -> Result<()> {
+        writer.pending = Some(status);
+        write_confirmed_only_marker(
+            &self.path,
+            &self.identity,
+            ConfirmedOnlyMarker::Reserved(status),
+        )?;
+        writer.current = status;
+        writer.pending = None;
+        self.reserved_through
+            .store(status.reserved_through.value(), Ordering::Release);
+        Ok(())
+    }
+}
+
+impl ConfirmedSigningMaintenance {
+    fn operation_id(self) -> HashType {
+        match self {
+            Self::Frozen { operation_id } | Self::Draining { operation_id, .. } => operation_id,
+        }
+    }
 }
 
 impl ConfirmedOnlyActivation {
@@ -134,7 +175,7 @@ impl ConfirmedOnlyActivation {
             Some(ConfirmedOnlyMarker::Synchronous) => {
                 Some(extend_signing_nonce(committed_nonce, 1)?)
             }
-            Some(ConfirmedOnlyMarker::Reserved(reserved)) => Some(reserved),
+            Some(ConfirmedOnlyMarker::Reserved(status)) => Some(status.reserved_through),
         };
         let reservation = if let Some(window) = self.window {
             // A V1 restart may have signed one epoch beyond its archive. Keep
@@ -148,19 +189,29 @@ impl ConfirmedOnlyActivation {
                     writer.write_all(&guard).map_err(activation_error)
                 })?;
             }
-            if !matches!(self.marker, Some(ConfirmedOnlyMarker::Reserved(_))) {
-                write_confirmed_only_marker(
-                    &self.path,
-                    &self.identity,
-                    ConfirmedOnlyMarker::Reserved(reserved_through),
-                )?;
-            }
+            let status = match self.marker {
+                Some(ConfirmedOnlyMarker::Reserved(status)) => status,
+                _ => ConfirmedSigningWindowStatus {
+                    reserved_through,
+                    maintenance: None,
+                },
+            };
+            // Reopen can observe a replacement whose directory sync failed.
+            // Publish the same fence and hold only after its durable rewrite.
+            write_confirmed_only_marker(
+                &self.path,
+                &self.identity,
+                ConfirmedOnlyMarker::Reserved(status),
+            )?;
             Some(ConfirmedSigningReservation {
                 path: self.path.clone(),
                 identity: self.identity,
                 window,
                 reserved_through: AtomicU64::new(reserved_through.value()),
-                writer: Mutex::new(()),
+                writer: Mutex::new(ConfirmedSigningWriter {
+                    current: status,
+                    pending: None,
+                }),
             })
         } else {
             if self.marker.is_none() {
@@ -263,12 +314,29 @@ fn read_confirmed_only_marker(
     }
     let marker = match version {
         1 => ConfirmedOnlyMarker::Synchronous,
-        2 => {
+        2 | 3 => {
             let reserved = Nonce::deserialize_reader(&mut file).map_err(activation_error)?;
             if reserved.value() == 0 {
                 return Err(activation_error("signing reservation is empty"));
             }
-            ConfirmedOnlyMarker::Reserved(reserved)
+            let maintenance = if version == 3 {
+                Some(
+                    ConfirmedSigningMaintenance::deserialize_reader(&mut file)
+                        .map_err(activation_error)?,
+                )
+            } else {
+                None
+            };
+            if matches!(maintenance, Some(ConfirmedSigningMaintenance::Draining { through, .. }) if through < reserved)
+            {
+                return Err(activation_error(
+                    "drain ceiling precedes the durable reservation",
+                ));
+            }
+            ConfirmedOnlyMarker::Reserved(ConfirmedSigningWindowStatus {
+                reserved_through: reserved,
+                maintenance,
+            })
         }
         _ => return Err(activation_error("unknown marker version")),
     };
@@ -288,9 +356,15 @@ fn write_confirmed_only_marker(
             ConfirmedOnlyMarker::Synchronous => {
                 BorshSerialize::serialize(&(1u16, identity), writer)
             }
-            ConfirmedOnlyMarker::Reserved(reserved) => {
-                BorshSerialize::serialize(&(2u16, identity, reserved), writer)
-            }
+            ConfirmedOnlyMarker::Reserved(status) => match status.maintenance {
+                Some(maintenance) => BorshSerialize::serialize(
+                    &(3u16, identity, status.reserved_through, maintenance),
+                    writer,
+                ),
+                None => {
+                    BorshSerialize::serialize(&(2u16, identity, status.reserved_through), writer)
+                }
+            },
         }
         .map_err(activation_error)
     })
@@ -483,6 +557,23 @@ fn background_signer_migrates_v1_without_releasing_or_downgrading_the_fence() {
 
     let synchronous = NodeRuntime::try_new(configure(true)).unwrap();
     let target = synchronous.next_epoch_target().unwrap();
+    let operation = HashType::hash(b"legacy maintenance");
+    assert!(synchronous.confirmed_signing_window_status().is_err());
+    assert!(
+        synchronous
+            .freeze_confirmed_signing_window(operation)
+            .is_err()
+    );
+    assert!(
+        synchronous
+            .drain_confirmed_signing_window_through(operation, target.nonce)
+            .is_err()
+    );
+    assert!(
+        synchronous
+            .resume_confirmed_signing_window(operation)
+            .is_err()
+    );
     let original = borsh::to_vec(&(
         1u16,
         target.group_id,
@@ -545,6 +636,179 @@ fn background_signer_retains_its_ceiling_when_reservation_update_cannot_persist(
     fs::rename(&backup, &marker).unwrap();
     assert!(runtime.refresh_confirmed_signing_window().unwrap());
     assert!(runtime.epoch_signing_permitted(&unreserved));
+}
+
+#[cfg(test)]
+#[test]
+fn background_signing_maintenance_drains_to_one_ceiling_across_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let identity = NodeIdentity::generate("tcp", "127.0.0.1", 8084);
+    let marker = directory.path().join("signer");
+    let epochs = directory.path().join("epochs");
+    let configure = |initialize| {
+        RuntimeConfig::new(identity.clone())
+            .with_verified_epoch_log_path(&epochs)
+            .with_confirmed_only_signing(&marker, std::time::Duration::from_secs(60), initialize)
+            .with_background_verified_storage(NonZeroU64::new(4).unwrap())
+    };
+    let operation_id = HashType::hash(b"coordinated maintenance");
+    let other = HashType::hash(b"other operation");
+    let through = Nonce::new(5);
+    let runtime = NodeRuntime::try_new(configure(true)).unwrap();
+    assert!(
+        runtime
+            .drain_confirmed_signing_window_through(operation_id, through)
+            .is_err()
+    );
+    assert!(
+        runtime
+            .confirmed_signing_window_status()
+            .unwrap()
+            .maintenance
+            .is_none()
+    );
+    let frozen = runtime
+        .freeze_confirmed_signing_window(operation_id)
+        .unwrap();
+    assert_eq!(frozen.reserved_through, Nonce::new(4));
+    assert_eq!(
+        frozen.maintenance,
+        Some(ConfirmedSigningMaintenance::Frozen { operation_id })
+    );
+    assert_eq!(
+        runtime
+            .freeze_confirmed_signing_window(operation_id)
+            .unwrap(),
+        frozen
+    );
+    assert!(runtime.freeze_confirmed_signing_window(other).is_err());
+    assert!(
+        runtime
+            .drain_confirmed_signing_window_through(operation_id, Nonce::new(3))
+            .is_err()
+    );
+
+    advance_confirmed_fixture(&runtime, &identity, 2);
+    while runtime.flush_verified_epoch_archive().unwrap() {}
+    assert!(!runtime.refresh_confirmed_signing_window().unwrap());
+    let draining = runtime
+        .drain_confirmed_signing_window_through(operation_id, through)
+        .unwrap();
+    assert_eq!(draining.reserved_through, Nonce::new(4));
+    assert!(runtime.refresh_confirmed_signing_window().unwrap());
+    let drained = ConfirmedSigningWindowStatus {
+        reserved_through: through,
+        ..draining
+    };
+    assert_eq!(
+        runtime
+            .drain_confirmed_signing_window_through(operation_id, through)
+            .unwrap(),
+        drained
+    );
+    assert_eq!(
+        runtime
+            .freeze_confirmed_signing_window(operation_id)
+            .unwrap(),
+        drained
+    );
+    assert!(
+        runtime
+            .drain_confirmed_signing_window_through(operation_id, Nonce::new(6))
+            .is_err()
+    );
+    assert_eq!(&fs::read(&marker).unwrap()[..2], &3u16.to_le_bytes());
+    drop(runtime);
+
+    let reopened = NodeRuntime::try_new(configure(false)).unwrap();
+    assert_eq!(reopened.confirmed_signing_window_status().unwrap(), drained);
+    advance_confirmed_fixture(&reopened, &identity, 4);
+    while reopened.flush_verified_epoch_archive().unwrap() {}
+    let last_reserved = reopened.next_epoch_target().unwrap();
+    assert_eq!(last_reserved.nonce, through);
+    assert!(!reopened.can_sign_epoch_target(&last_reserved).unwrap());
+    assert!(!reopened.refresh_confirmed_signing_window().unwrap());
+    advance_confirmed_fixture(&reopened, &identity, 5);
+    while reopened.flush_verified_epoch_archive().unwrap() {}
+    let next = reopened.next_epoch_target().unwrap();
+    assert!(!reopened.can_sign_epoch_target(&next).unwrap());
+    assert!(reopened.resume_confirmed_signing_window(other).is_err());
+    let resumed = reopened
+        .resume_confirmed_signing_window(operation_id)
+        .unwrap();
+    assert_eq!(
+        resumed,
+        ConfirmedSigningWindowStatus {
+            reserved_through: through,
+            maintenance: None
+        }
+    );
+    assert_eq!(
+        reopened
+            .resume_confirmed_signing_window(operation_id)
+            .unwrap(),
+        resumed
+    );
+    assert_eq!(&fs::read(&marker).unwrap()[..2], &2u16.to_le_bytes());
+    assert!(reopened.refresh_confirmed_signing_window().unwrap());
+    assert!(reopened.can_sign_epoch_target(&next).unwrap());
+}
+
+#[cfg(test)]
+#[test]
+fn background_signing_maintenance_reconciles_a_visible_replacement_before_renewing() {
+    let directory = tempfile::tempdir().unwrap();
+    let identity = NodeIdentity::generate("tcp", "127.0.0.1", 8085);
+    let runtime = NodeRuntime::try_new(
+        RuntimeConfig::new(identity.clone())
+            .with_verified_epoch_log_path(directory.path().join("epochs"))
+            .with_confirmed_only_signing(
+                directory.path().join("signer"),
+                std::time::Duration::from_secs(60),
+                true,
+            )
+            .with_background_verified_storage(NonZeroU64::new(4).unwrap()),
+    )
+    .unwrap();
+    advance_confirmed_fixture(&runtime, &identity, 2);
+    while runtime.flush_verified_epoch_archive().unwrap() {}
+    let reservation = runtime.confirmed_signing_reservation().unwrap();
+    let mut target = runtime.next_epoch_target().unwrap();
+    target.nonce = Nonce::new(6);
+
+    // Model a successful rename with an uncertain sync result while the
+    // caller still advertises the preceding reservation.
+    let renewed = ConfirmedSigningWindowStatus {
+        reserved_through: target.nonce,
+        maintenance: None,
+    };
+    write_confirmed_only_marker(
+        &reservation.path,
+        &reservation.identity,
+        ConfirmedOnlyMarker::Reserved(renewed),
+    )
+    .unwrap();
+    assert!(!runtime.epoch_signing_permitted(&target));
+    assert_eq!(runtime.confirmed_signing_window_status().unwrap(), renewed);
+    assert!(runtime.epoch_signing_permitted(&target));
+
+    let frozen = ConfirmedSigningWindowStatus {
+        maintenance: Some(ConfirmedSigningMaintenance::Frozen {
+            operation_id: HashType::hash(b"uncertain freeze"),
+        }),
+        ..renewed
+    };
+    reservation.writer.lock().unwrap().pending = Some(frozen);
+    write_confirmed_only_marker(
+        &reservation.path,
+        &reservation.identity,
+        ConfirmedOnlyMarker::Reserved(frozen),
+    )
+    .unwrap();
+    advance_confirmed_fixture(&runtime, &identity, 4);
+    while runtime.flush_verified_epoch_archive().unwrap() {}
+    assert!(!runtime.refresh_confirmed_signing_window().unwrap());
+    assert_eq!(runtime.confirmed_signing_window_status().unwrap(), frozen);
 }
 
 impl NodeRuntime {
@@ -936,6 +1200,182 @@ impl NodeRuntime {
         Ok(self.epoch_signing_permitted(target) && self.next_epoch_target()? == *target)
     }
 
+    /// Returns the durable reservation and the active maintenance operation.
+    pub fn confirmed_signing_window_status(&self) -> Result<ConfirmedSigningWindowStatus> {
+        let reservation = self.require_confirmed_signing_reservation()?;
+        let mut writer = reservation
+            .writer
+            .lock()
+            .map_err(|_| activation_error("signing reservation lock poisoned"))?;
+        self.reconcile_confirmed_signing_status(reservation, &mut writer)?;
+        Ok(writer.current)
+    }
+
+    /// Durably freezes reservation renewal while coordinating a maintenance operation.
+    pub fn freeze_confirmed_signing_window(
+        &self,
+        operation_id: HashType,
+    ) -> Result<ConfirmedSigningWindowStatus> {
+        self.update_confirmed_signing_maintenance(
+            operation_id,
+            Some(ConfirmedSigningMaintenance::Frozen { operation_id }),
+        )
+    }
+
+    /// Durably sets the maximum renewal epoch for this maintenance operation.
+    ///
+    /// The coordinated ceiling must cover every epoch already reserved.
+    pub fn drain_confirmed_signing_window_through(
+        &self,
+        operation_id: HashType,
+        through: Nonce,
+    ) -> Result<ConfirmedSigningWindowStatus> {
+        self.update_confirmed_signing_maintenance(
+            operation_id,
+            Some(ConfirmedSigningMaintenance::Draining {
+                operation_id,
+                through,
+            }),
+        )
+    }
+
+    /// Completes the matching maintenance operation and restores automatic renewal.
+    pub fn resume_confirmed_signing_window(
+        &self,
+        operation_id: HashType,
+    ) -> Result<ConfirmedSigningWindowStatus> {
+        self.update_confirmed_signing_maintenance(operation_id, None)
+    }
+
+    fn update_confirmed_signing_maintenance(
+        &self,
+        operation_id: HashType,
+        requested: Option<ConfirmedSigningMaintenance>,
+    ) -> Result<ConfirmedSigningWindowStatus> {
+        use ConfirmedSigningMaintenance::{Draining, Frozen};
+
+        let reservation = self.require_confirmed_signing_reservation()?;
+        let mut writer = reservation
+            .writer
+            .lock()
+            .map_err(|_| activation_error("signing reservation lock poisoned"))?;
+        self.reconcile_confirmed_signing_status(reservation, &mut writer)?;
+        let current = writer.current;
+        if current
+            .maintenance
+            .is_some_and(|active| active.operation_id() != operation_id)
+        {
+            return Err(BlossomError::InvalidConfiguration(
+                "another confirmed signing maintenance operation is active".into(),
+            ));
+        }
+        match (current.maintenance, requested) {
+            (None, Some(Draining { .. })) => {
+                return Err(BlossomError::InvalidConfiguration(
+                    "freeze confirmed signing before setting a drain ceiling".into(),
+                ));
+            }
+            (Some(Draining { .. }), Some(Frozen { .. })) => return Ok(current),
+            (Some(Draining { through: old, .. }), Some(Draining { through, .. }))
+                if old != through =>
+            {
+                return Err(BlossomError::InvalidConfiguration(
+                    "confirmed signing drain ceiling is already set for this operation".into(),
+                ));
+            }
+            (_, Some(Draining { through, .. })) if through < current.reserved_through => {
+                return Err(BlossomError::InvalidConfiguration(
+                    "signing renewal ceiling precedes the durable reservation".into(),
+                ));
+            }
+            _ => {}
+        }
+        if current.maintenance != requested {
+            reservation.persist_status(
+                &mut writer,
+                ConfirmedSigningWindowStatus {
+                    maintenance: requested,
+                    ..current
+                },
+            )?;
+        }
+        Ok(writer.current)
+    }
+
+    fn reconcile_confirmed_signing_status(
+        &self,
+        reservation: &ConfirmedSigningReservation,
+        writer: &mut ConfirmedSigningWriter,
+    ) -> Result<()> {
+        let stored = reservation.stored_status()?;
+        let current = writer.current;
+        if stored == current {
+            writer.pending = None;
+            return Ok(());
+        }
+        if stored.reserved_through < current.reserved_through
+            || (stored.maintenance != current.maintenance && writer.pending != Some(stored))
+        {
+            return Err(activation_error(
+                "signing reservation marker conflicts with the authorized status",
+            ));
+        }
+        if stored.reserved_through > current.reserved_through {
+            let base = self.confirmed_signing_renewal_base(self.confirmed_signing_head()?)?;
+            let cap = base.value().saturating_add(reservation.window.get());
+            if stored.reserved_through.value() > cap
+                || matches!(
+                    current.maintenance,
+                    Some(ConfirmedSigningMaintenance::Frozen { .. })
+                )
+            {
+                return Err(activation_error(
+                    "signing reservation marker is outside the renewal range",
+                ));
+            }
+        }
+        // A previous replacement can rename before the directory sync fails.
+        // Publish the observed status only after repeating the durable write.
+        reservation.persist_status(writer, stored)
+    }
+
+    fn confirmed_signing_reservation(&self) -> Option<&ConfirmedSigningReservation> {
+        self.inner
+            .confirmed_only_signer
+            .as_ref()?
+            .reservation
+            .as_ref()
+    }
+
+    fn require_confirmed_signing_reservation(&self) -> Result<&ConfirmedSigningReservation> {
+        self.confirmed_signing_reservation().ok_or_else(|| {
+            BlossomError::InvalidConfiguration(
+                "signing window control requires a confirmed-only background-storage signer".into(),
+            )
+        })
+    }
+
+    fn confirmed_signing_head(&self) -> Result<Nonce> {
+        Ok(self
+            .inner
+            .state
+            .read()
+            .expect("state lock poisoned")
+            .epochchain
+            .epochchain
+            .last()
+            .ok_or(BlossomError::EmptyEpochChain)?
+            .body
+            .nonce)
+    }
+
+    fn confirmed_signing_renewal_base(&self, committed: Nonce) -> Result<Nonce> {
+        let archived = self.verified_epoch_archive_nonce().ok_or_else(|| {
+            activation_error("signing reservation requires a durable archive watermark")
+        })?;
+        Ok(committed.min(archived))
+    }
+
     /// Durably extends a background-storage signer's window when half remains.
     ///
     /// Call this blocking maintenance operation outside the consensus hot path.
@@ -949,57 +1389,55 @@ impl NodeRuntime {
         let Some(reservation) = &signer.reservation else {
             return Ok(false);
         };
-        let _writer = reservation
+        let mut writer = reservation
             .writer
             .lock()
             .map_err(|_| activation_error("signing reservation lock poisoned"))?;
-        let committed = self
-            .inner
-            .state
-            .read()
-            .expect("state lock poisoned")
-            .epochchain
-            .epochchain
-            .last()
-            .ok_or(BlossomError::EmptyEpochChain)?
-            .body
-            .nonce;
-        let reserved = Nonce::new(reservation.reserved_through.load(Ordering::Acquire));
+        let original = writer.current.reserved_through;
+        if writer.pending.is_some() {
+            self.reconcile_confirmed_signing_status(reservation, &mut writer)?;
+        }
+        let reserved = writer.current.reserved_through;
+        let renewed = reserved > original;
+        let ceiling = match writer.current.maintenance {
+            Some(ConfirmedSigningMaintenance::Frozen { .. }) => return Ok(renewed),
+            Some(ConfirmedSigningMaintenance::Draining { through, .. }) => Some(through),
+            None => None,
+        };
+        if ceiling.is_some_and(|through| through <= reserved) {
+            return Ok(renewed);
+        }
+        let committed = self.confirmed_signing_head()?;
         if signer
             .blocked_through
             .is_some_and(|blocked| committed < blocked)
             || reserved.value().saturating_sub(committed.value()) > reservation.window.get() / 2
         {
-            return Ok(false);
+            return Ok(renewed);
         }
 
-        let archived = self.verified_epoch_archive_nonce().ok_or_else(|| {
-            activation_error("signing reservation requires a durable archive watermark")
-        })?;
-        let desired = extend_signing_nonce(committed.min(archived), reservation.window.get())?;
-        if desired <= reserved {
-            return Ok(false);
-        }
-        let Some(ConfirmedOnlyMarker::Reserved(stored)) =
-            read_confirmed_only_marker(&reservation.path, &reservation.identity)?
-        else {
-            return Err(activation_error("signing reservation marker is missing"));
+        let base = self.confirmed_signing_renewal_base(committed)?;
+        let desired = match ceiling {
+            Some(through) => {
+                Nonce::new(base.value().saturating_add(reservation.window.get())).min(through)
+            }
+            None => extend_signing_nonce(base, reservation.window.get())?,
         };
-        if stored < reserved || stored > desired {
-            return Err(activation_error(
-                "signing reservation marker is outside the renewal range",
-            ));
+        if desired <= reserved {
+            return Ok(renewed);
         }
-        // A prior write can fail after renaming its new reservation. Persist
-        // at least that value before advertising any newly authorized nonce.
-        write_confirmed_only_marker(
-            &reservation.path,
-            &reservation.identity,
-            ConfirmedOnlyMarker::Reserved(desired),
+        self.reconcile_confirmed_signing_status(reservation, &mut writer)?;
+        let current = writer.current;
+        if desired <= current.reserved_through {
+            return Ok(current.reserved_through > original);
+        }
+        reservation.persist_status(
+            &mut writer,
+            ConfirmedSigningWindowStatus {
+                reserved_through: desired,
+                ..current
+            },
         )?;
-        reservation
-            .reserved_through
-            .store(desired.value(), Ordering::Release);
         Ok(true)
     }
 

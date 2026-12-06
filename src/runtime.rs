@@ -495,6 +495,37 @@ struct RuntimeInner {
         Mutex<BTreeMap<MembershipLeaseChallenge, MembershipLeaseWatermark>>,
 }
 
+/// A durable hold on automatic confirmed signing reservation renewal.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, BorshSerialize, BorshDeserialize,
+)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+#[borsh(use_discriminant = true)]
+#[repr(u8)]
+pub enum ConfirmedSigningMaintenance {
+    /// Keep the current reservation cap while coordinating a maintenance epoch.
+    Frozen {
+        /// The coordinator's identifier for this maintenance operation.
+        operation_id: HashType,
+    } = 0,
+    /// Allow reservation renewal up to a coordinated epoch.
+    Draining {
+        /// The coordinator's identifier for this maintenance operation.
+        operation_id: HashType,
+        /// The latest epoch that this operation may reserve.
+        through: Nonce,
+    } = 1,
+}
+
+/// The durable confirmed signing reservation and its current maintenance hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmedSigningWindowStatus {
+    /// Latest epoch authorized by the durable reservation.
+    pub reserved_through: Nonce,
+    /// The maintenance operation governing future renewal, if any.
+    pub maintenance: Option<ConfirmedSigningMaintenance>,
+}
+
 struct ConfirmedOnlySigner {
     blocked_through: Option<Nonce>,
     reservation: Option<core::ConfirmedSigningReservation>,
