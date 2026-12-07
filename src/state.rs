@@ -946,10 +946,50 @@ impl Serialize for EpochNonce {
     }
 }
 
-#[derive(Serialize, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub enum PendingDispatch {
     Decoded(Dispatch),
     Hot(HotDispatch),
+    VerifiedDecoded(VerifiedDecodedDispatch),
+}
+
+impl Serialize for PendingDispatch {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Self::Decoded(dispatch) => {
+                serializer.serialize_newtype_variant("PendingDispatch", 0, "Decoded", dispatch)
+            }
+            Self::Hot(dispatch) => {
+                serializer.serialize_newtype_variant("PendingDispatch", 1, "Hot", dispatch)
+            }
+            Self::VerifiedDecoded(verified) => {
+                serializer.serialize_newtype_variant("PendingDispatch", 1, "Hot", verified)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VerifiedDecodedDispatch {
+    pub(crate) dispatch: Dispatch,
+    // Keep charging the original hot payload until quorum verification consumes it.
+    pub(crate) wire_bytes: usize,
+    pub(crate) wire_block_count: usize,
+}
+
+impl Serialize for VerifiedDecodedDispatch {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut state = serializer.serialize_struct("HotDispatch", 5)?;
+        state.serialize_field("header", &self.dispatch.header)?;
+        state.serialize_field("blocks_hash", &self.dispatch.body.blocks_hash)?;
+        state.serialize_field(
+            "signature_tree_hash",
+            &self.dispatch.body.signature_tree_hash,
+        )?;
+        state.serialize_field("block_count", &self.wire_block_count)?;
+        state.serialize_field("payload_len", &self.wire_bytes)?;
+        state.end()
+    }
 }
 
 impl PendingDispatch {
@@ -963,6 +1003,10 @@ impl PendingDispatch {
                 dispatch.header.sender,
                 dispatch.header.signature.owned_signature(),
             ),
+            Self::VerifiedDecoded(verified) => (
+                verified.dispatch.header.sender,
+                verified.dispatch.header.signature.owned_signature(),
+            ),
         }
     }
 
@@ -974,6 +1018,7 @@ impl PendingDispatch {
         match self {
             Self::Decoded(_) => None,
             Self::Hot(dispatch) => Some(dispatch.payload_len()),
+            Self::VerifiedDecoded(verified) => Some(verified.wire_bytes),
         }
     }
 }
@@ -1157,6 +1202,7 @@ impl TempQuorum {
             let decoded_dispatch;
             let dispatch = match pending {
                 PendingDispatch::Decoded(decoded) => decoded,
+                PendingDispatch::VerifiedDecoded(verified) => &verified.dispatch,
                 PendingDispatch::Hot(raw) => match raw.to_dispatch() {
                     Ok(decoded) => {
                         decoded_dispatch = decoded;

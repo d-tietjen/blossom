@@ -1,6 +1,7 @@
 //! Inbound message authentication, validation, buffering, and dispatch.
 
 use super::*;
+use crate::state::VerifiedDecodedDispatch;
 use crate::telemetry::EpochTraceStage;
 
 impl NodeRuntime {
@@ -349,19 +350,18 @@ impl NodeRuntime {
                 quorum.received_dispatches.push(sender);
                 return Ok(MessageReceipt::accepted("dispatch"));
             }
+            let wire_bytes = message.payload_len();
+            let wire_block_count = message.block_count();
             let decoded_message = message.to_dispatch()?;
+            drop(message);
             self.verify_dispatch_payload(&decoded_message.header, &decoded_message.body)?;
             self.persist_blocks_if_configured(decoded_message.body.blocks.values())?;
+            let header = decoded_message.header.clone();
+            let blocks_hash = decoded_message.body.blocks_hash;
             let mut state = self.inner.state.write().expect("state lock poisoned");
-            let sender = message.header.sender;
-            let last_epoch = message.header.last_epoch;
-            let nonce = message.header.nonce;
-            let round = message.header.round;
-            let identity = (
-                message.header.signature.owned_signature(),
-                decoded_message.body.blocks_hash,
-            );
-            let quorum = state.get_mut_quorum(&last_epoch, nonce, round);
+            let sender = header.sender;
+            let identity = (header.signature.owned_signature(), blocks_hash);
+            let quorum = state.get_mut_quorum(&header.last_epoch, header.nonce, header.round);
             if let Some(recorded) = quorum.received_dispatch_identities.get(&sender) {
                 if *recorded == identity {
                     return Ok(MessageReceipt::accepted("dispatch_replay"));
@@ -370,25 +370,23 @@ impl NodeRuntime {
                     "conflicting dispatch from {sender}"
                 )));
             }
+            let verified_blocks = decoded_message.body.blocks.clone();
             quorum.try_push_pending_dispatch(
-                PendingDispatch::Hot(message),
+                PendingDispatch::VerifiedDecoded(VerifiedDecodedDispatch {
+                    dispatch: decoded_message,
+                    wire_bytes,
+                    wire_block_count,
+                }),
                 configured_max_pending_raw_dispatch_bytes(),
                 configured_max_pending_raw_dispatch_bytes_per_sender(),
             )?;
             quorum.msg_matrix.update_dispatch_received(true, sender);
-            let verified_blocks = decoded_message.body.blocks;
             let blocks = verified_blocks.len();
             record_verified_dispatch_blocks(quorum, verified_blocks);
             quorum.received_dispatch_identities.insert(sender, identity);
             quorum.received_dispatches.push(sender);
             drop(state);
-            self.trace_writer_accepted(
-                &decoded_message.header,
-                decoded_message.body.blocks_hash,
-                blocks,
-                started,
-                "hot_dispatch",
-            );
+            self.trace_writer_accepted(&header, blocks_hash, blocks, started, "hot_dispatch");
             Ok(MessageReceipt::accepted("dispatch"))
         })();
         self.finish_telemetry_span(span, &result);

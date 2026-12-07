@@ -443,6 +443,86 @@ fn receive_dispatch_updates_pending_state_and_message_matrix() {
 }
 
 #[test]
+fn verified_hot_dispatch_reuses_decoded_blocks_and_charges_wire_bytes() {
+    use crate::wire::{EncodedFrame, FRAME_PREFIX_BYTES, WireRequest, WireRequestFrame};
+
+    let (runtime, keypairs, target) = runtime_with_peers();
+    let signer = round_signer(&runtime, &keypairs, &target, 0);
+    let block = signed_block_for_target(signer, &target, b"reuse-authenticated-dispatch");
+    let block_hash = block.hash;
+    let dispatch =
+        signed_dispatch_for_blocks(signer, &target, BTreeMap::from([(block_hash, block)]));
+    let signature_tree_hash = dispatch.body.signature_tree_hash;
+    let frame =
+        EncodedFrame::encode_hot_wire_request(&WireRequest::Message(Msg::Dispatch(dispatch)))
+            .unwrap()
+            .unwrap();
+    let WireRequestFrame::HotDispatch(raw) = crate::wire::decode_wire_request_frame(
+        bytes::Bytes::copy_from_slice(&frame.as_bytes()[FRAME_PREFIX_BYTES..]),
+    )
+    .unwrap() else {
+        panic!("expected hot dispatch")
+    };
+    let wire_bytes = raw.payload_len();
+    let original_diagnostics = serde_json::to_value(PendingDispatch::Hot(raw.clone())).unwrap();
+
+    assert_eq!(
+        runtime.receive_hot_dispatch(raw.clone()).unwrap().kind,
+        "dispatch"
+    );
+    assert_eq!(
+        runtime.receive_hot_dispatch(raw).unwrap().kind,
+        "dispatch_replay"
+    );
+
+    let mut state = runtime.inner.state.write().expect("state lock poisoned");
+    let quorum = state.get_mut_quorum(&target.last_epoch, target.nonce, 0);
+    let [pending] = quorum.pending_dispatches.as_slice() else {
+        panic!("expected exactly one pending dispatch")
+    };
+    let PendingDispatch::VerifiedDecoded(verified) = pending else {
+        panic!("expected authenticated dispatch to already be decoded")
+    };
+    assert_eq!(serde_json::to_value(pending).unwrap(), original_diagnostics);
+    assert!(std::ptr::eq(
+        verified.dispatch.body.blocks[&block_hash].body.txs[0].payload(),
+        quorum.verified_blocks[&block_hash].body.txs[0].payload(),
+    ));
+    assert_eq!(quorum.pending_raw_dispatch_bytes(), wire_bytes);
+    assert_eq!(
+        quorum.pending_raw_dispatch_bytes_for_sender(&signer.public),
+        wire_bytes
+    );
+
+    let pending = pending.clone();
+    quorum.verify();
+    assert!(
+        quorum
+            .verified_signature_tree_hashes
+            .contains_key(&signature_tree_hash)
+    );
+    assert!(quorum.verified_blocks.contains_key(&block_hash));
+    assert!(quorum.pending_dispatches.is_empty());
+    assert_eq!(quorum.pending_raw_dispatch_bytes(), 0);
+    for (quorum_limit, sender_limit, expected) in [
+        (wire_bytes - 1, wire_bytes, "quorum cap"),
+        (wire_bytes, wire_bytes - 1, "sender cap"),
+    ] {
+        assert!(matches!(
+            quorum.try_push_pending_dispatch(pending.clone(), quorum_limit, sender_limit),
+            Err(BlossomError::WireProtocol(message)) if message.contains(expected)
+        ));
+    }
+    quorum.clear_verified_blocks();
+    quorum
+        .try_push_pending_dispatch(pending, wire_bytes, wire_bytes)
+        .unwrap();
+    quorum.verify();
+    assert!(quorum.verified_blocks.contains_key(&block_hash));
+    assert_eq!(quorum.pending_raw_dispatch_bytes(), 0);
+}
+
+#[test]
 fn receive_dispatch_excludes_equivocated_validator_blocks() {
     let (runtime, keypairs, target) = runtime_with_peers();
     let signer = round_signer(&runtime, &keypairs, &target, 0);
