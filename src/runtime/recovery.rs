@@ -36,6 +36,26 @@ impl NodeRuntime {
         }
     }
 
+    /// Offloads a bounded prefix of locally durable certified epochs.
+    ///
+    /// Keep at least `keep_local` recent records on disk. Each object is read
+    /// back before local reclamation. Call from a background storage worker
+    /// since the storage provider may perform blocking network I/O.
+    pub fn offload_verified_epochs(
+        &self,
+        keep_local: NonZeroUsize,
+        limit: NonZeroUsize,
+    ) -> Result<usize> {
+        let log = self.inner.verified_epoch_log.as_ref().ok_or_else(|| {
+            BlossomError::Io("cold epoch offload requires a durable verified archive".into())
+        })?;
+        let plan = log
+            .lock()
+            .map_err(|_| BlossomError::Io("verified epoch log lock poisoned".into()))?
+            .offload_plan(keep_local, limit)?;
+        plan.offload()
+    }
+
     /// Returns one owned epoch, authenticating an evicted record against its
     /// digest before decoding it. Returns `None` only above the installed head.
     pub fn epoch_by_nonce(&self, nonce: Nonce) -> Result<Option<Epoch>> {

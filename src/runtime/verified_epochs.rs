@@ -7,11 +7,15 @@ use super::*;
 use sha2::{Digest, Sha256};
 use verified_view_commit::CertifiedViewEpoch;
 
+mod offload;
+pub use offload::{ColdEpochStore, VerifiedEpochArchiveReader};
+
 const RECORD_VERSION: u16 = 1;
 const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
 
 pub(super) struct VerifiedEpochLog {
     directory: PathBuf,
+    reader: VerifiedEpochArchiveReader,
     records: Vec<RecordDigest>,
     _exclusive: File,
 }
@@ -25,12 +29,16 @@ struct RecordDigest {
 
 /// A bounded copy of archive metadata; reading it requires no runtime locks.
 pub(super) struct DetachedEpochRange {
-    directory: PathBuf,
+    reader: VerifiedEpochArchiveReader,
     first_index: usize,
     records: Vec<RecordDigest>,
 }
 
 impl DetachedEpochRange {
+    pub(super) fn offload(self) -> Result<usize> {
+        self.reader.clone().offload(self)
+    }
+
     pub(super) fn len(&self) -> usize {
         self.records.len()
     }
@@ -48,23 +56,24 @@ impl DetachedEpochRange {
             .enumerate()
             .map(|(offset, expected)| {
                 let nonce = Nonce::new((self.first_index + offset) as u64);
-                let path = record_path(&self.directory, nonce);
-                let metadata = fs::symlink_metadata(&path).map_err(storage_error)?;
-                if !metadata.is_file() {
-                    return Err(storage_error("epoch record is not a regular file"));
-                }
-                let file = File::open(path).map_err(storage_error)?;
-                let bytes = read_authenticated_record(&file, expected.encoded_len)?;
-                let actual_sha256: [u8; 32] = Sha256::digest(&bytes).into();
-                if bytes.len() != expected.encoded_len || actual_sha256 != expected.sha256 {
-                    return Err(storage_error(
-                        "durable epoch record changed after validation",
-                    ));
-                }
+                let bytes = self
+                    .reader
+                    .read_bounded(nonce, Some(expected.encoded_len))?;
+                verify_record(&bytes, expected)?;
                 decode_record(&bytes, nonce)
             })
             .collect()
     }
+}
+
+fn verify_record(bytes: &[u8], expected: RecordDigest) -> Result<()> {
+    let actual_sha256: [u8; 32] = Sha256::digest(bytes).into();
+    if bytes.len() != expected.encoded_len || actual_sha256 != expected.sha256 {
+        return Err(storage_error(
+            "durable epoch record changed after validation",
+        ));
+    }
+    Ok(())
 }
 
 struct HashingWriter<W> {
@@ -105,6 +114,7 @@ impl VerifiedEpochLog {
         snapshot: Option<EpochChain>,
         removal_policy: ConsensusNodeRemovalPolicy,
         bounded_history: Option<NonZeroUsize>,
+        cold_store: Option<Arc<dyn ColdEpochStore>>,
     ) -> Result<(Self, EpochChain)> {
         if bounded_history.is_some() && snapshot.is_some() {
             return Err(storage_error(
@@ -122,20 +132,42 @@ impl VerifiedEpochLog {
             .open(directory.join(".lock"))
             .map_err(storage_error)?;
         exclusive.try_lock().map_err(storage_error)?;
-        let mut record_count = 0usize;
+        let reader = VerifiedEpochArchiveReader::open(directory.clone(), cold_store)?;
+        let first_local = reader.first_local();
+        let mut local_count = 0u64;
+        let mut next_nonce = first_local;
+        let mut next_delete = first_local;
         for entry in fs::read_dir(&directory).map_err(storage_error)? {
             let entry = entry.map_err(storage_error)?;
             let path = entry.path();
             if path.extension().is_none_or(|suffix| suffix != "epoch") {
                 continue;
             }
+            let nonce = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(|stem| stem.parse::<u64>().ok())
+                .filter(|nonce| path == record_path(&directory, Nonce::new(*nonce)))
+                .ok_or_else(|| storage_error("invalid epoch record filename"))?;
             if !entry.file_type().map_err(storage_error)?.is_file() {
                 return Err(storage_error("epoch record is not a regular file"));
             }
-            record_count = record_count
-                .checked_add(1)
-                .ok_or_else(|| storage_error("too many epoch records"))?;
+            if nonce < first_local {
+                next_delete = next_delete.min(nonce);
+            } else {
+                local_count += 1;
+                next_nonce = next_nonce.max(
+                    nonce
+                        .checked_add(1)
+                        .ok_or(BlossomError::InvalidEpochNonce)?,
+                );
+            }
         }
+        if next_nonce - first_local != local_count || (first_local != 0 && local_count == 0) {
+            return Err(storage_error("epoch records are not contiguous"));
+        }
+        reader.reset_cleanup_start(next_delete)?;
+        let record_count = usize::try_from(next_nonce).map_err(storage_error)?;
 
         let mut recovered: Vec<Epoch> = Vec::with_capacity(if bounded_history.is_some() {
             0
@@ -147,9 +179,7 @@ impl VerifiedEpochLog {
         let mut records = Vec::with_capacity(record_count);
         for index in 0..record_count {
             let nonce = Nonce::new(index as u64);
-            let file = File::open(record_path(&directory, nonce))
-                .map_err(|_| storage_error("epoch records are not contiguous"))?;
-            let bytes = read_record(&file)?;
+            let bytes = reader.read(nonce)?;
             let epoch = decode_record(&bytes, nonce)?;
             match bounded_tail
                 .as_ref()
@@ -187,6 +217,7 @@ impl VerifiedEpochLog {
         }
         let mut log = Self {
             directory,
+            reader,
             records,
             _exclusive: exclusive,
         };
@@ -437,10 +468,21 @@ impl VerifiedEpochLog {
             }
         }
         Ok(DetachedEpochRange {
-            directory: self.directory.clone(),
+            reader: self.reader.clone(),
             first_index,
             records,
         })
+    }
+
+    pub(super) fn offload_plan(
+        &self,
+        keep_local: NonZeroUsize,
+        limit: NonZeroUsize,
+    ) -> Result<DetachedEpochRange> {
+        let start = usize::try_from(self.reader.first_local()).map_err(storage_error)?;
+        let end = self.count().saturating_sub(keep_local.get());
+        let count = end.saturating_sub(start).min(limit.get());
+        self.detached_range(start, count, usize::MAX)
     }
 
     pub(super) fn count(&self) -> usize {
@@ -585,6 +627,124 @@ mod tests {
         assert!(runtime.try_produce_commit(0).unwrap().is_some());
         assert_eq!(runtime.status().unwrap().last_epoch_nonce, nonce);
         nonce
+    }
+
+    #[derive(Debug, Default)]
+    struct MemoryColdEpochs {
+        objects: Mutex<BTreeMap<u64, Vec<u8>>>,
+        fail_readback: std::sync::atomic::AtomicBool,
+    }
+
+    impl ColdEpochStore for MemoryColdEpochs {
+        fn namespace(&self) -> &str {
+            "test/certified-epochs"
+        }
+
+        fn read(&self, nonce: Nonce, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+            if self.fail_readback.load(Ordering::Relaxed) {
+                return Err(std::io::Error::other("injected cold read failure"));
+            }
+            let objects = self.objects.lock().unwrap();
+            let object = objects.get(&nonce.value()).ok_or(ErrorKind::NotFound)?;
+            if object.len() > max_bytes {
+                return Err(std::io::Error::other("oversized cold object"));
+            }
+            Ok(object.clone())
+        }
+
+        fn put_if_absent(&self, nonce: Nonce, bytes: &[u8]) -> std::io::Result<()> {
+            self.objects
+                .lock()
+                .unwrap()
+                .entry(nonce.value())
+                .or_insert_with(|| bytes.to_vec());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn cold_epoch_offload_reopens_and_authenticates_certified_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let directory = dir.path().join("epochs");
+        let source = NodeRuntime::new(RuntimeConfig::new(NodeIdentity::generate(
+            "tcp",
+            "127.0.0.1",
+            8080,
+        )));
+        for payload in [b"a", b"b", b"c"] {
+            commit(&source, payload);
+        }
+        let chain = source.epochchain();
+        let genesis = &chain.epochchain[0];
+        let policy = ConsensusNodeRemovalPolicy::disabled();
+        let store = Arc::new(MemoryColdEpochs::default());
+        let (log, _) = VerifiedEpochLog::open(
+            directory.clone(),
+            genesis,
+            Some(chain.clone()),
+            policy,
+            None,
+            Some(store.clone()),
+        )
+        .unwrap();
+        let keep = NonZeroUsize::new(2).unwrap();
+        let limit = NonZeroUsize::new(8).unwrap();
+
+        store.fail_readback.store(true, Ordering::Relaxed);
+        assert!(log.offload_plan(keep, limit).unwrap().offload().is_err());
+        assert!(record_path(&directory, Nonce::new(0)).is_file());
+        store.fail_readback.store(false, Ordering::Relaxed);
+        assert_eq!(log.offload_plan(keep, limit).unwrap().offload().unwrap(), 2);
+        assert!(!record_path(&directory, Nonce::new(0)).exists());
+        assert!(!record_path(&directory, Nonce::new(1)).exists());
+        assert!(record_path(&directory, Nonce::new(2)).is_file());
+        assert!(record_path(&directory, Nonce::new(3)).is_file());
+        let from_tiers = log
+            .detached_range(0, 4, usize::MAX)
+            .unwrap()
+            .read()
+            .unwrap();
+        assert!(
+            from_tiers
+                .iter()
+                .map(|epoch| epoch.hash)
+                .eq(chain.epochchain.iter().map(|epoch| epoch.hash))
+        );
+        drop(log);
+        assert!(
+            VerifiedEpochLog::open(directory.clone(), genesis, None, policy, None, None).is_err()
+        );
+
+        let (reopened, recovered) = VerifiedEpochLog::open(
+            directory,
+            genesis,
+            None,
+            policy,
+            Some(keep),
+            Some(store.clone()),
+        )
+        .unwrap();
+        assert!(
+            recovered
+                .epochchain
+                .iter()
+                .map(|epoch| epoch.hash)
+                .eq(chain.epochchain[2..].iter().map(|epoch| epoch.hash))
+        );
+        let cold_genesis = reopened
+            .detached_range(0, 1, usize::MAX)
+            .unwrap()
+            .read()
+            .unwrap();
+        assert_eq!(cold_genesis[0].hash, genesis.hash);
+        store.objects.lock().unwrap().get_mut(&0).unwrap()[2] ^= 1;
+        assert!(
+            reopened
+                .detached_range(0, 1, usize::MAX)
+                .unwrap()
+                .read()
+                .is_err()
+        );
     }
 
     #[test]
