@@ -174,12 +174,18 @@ impl LocalState {
         }
 
         let consensus = self.get_mut_consensus(epoch, nonce);
-        let peers = consensus.peers_with_us(round);
-        let nodes_in_quorum = peers.len() as u32;
+        if !consensus.quorum.contains_key(&round) {
+            let peers = consensus.peers_with_us(round);
+            let nodes_in_quorum = peers.len() as u32;
+            consensus.quorum.insert(
+                round,
+                init_quorum(nodes_in_quorum, &peers, &consensus.self_key),
+            );
+        }
         consensus
             .quorum
-            .entry(round)
-            .or_insert_with(|| init_quorum(nodes_in_quorum, &peers, &consensus.self_key))
+            .get_mut(&round)
+            .expect("quorum initialized")
     }
 
     pub fn num_pending_dispatches(&self, epoch: &HashType, nonce: Nonce, round: u8) -> usize {
@@ -1739,9 +1745,9 @@ impl Default for Timers {
 pub fn init_quorum(quorum: u32, peers: &[PubKey], self_key: &PubKey) -> TempQuorum {
     TempQuorum {
         dispatch_status: None,
-        received_dispatches: vec![],
+        received_dispatches: Vec::with_capacity(peers.len().saturating_sub(1)),
         received_dispatch_identities: BTreeMap::new(),
-        pending_dispatches: vec![],
+        pending_dispatches: Vec::with_capacity(peers.len().saturating_sub(1)),
         pending_blocks: BTreeMap::new(),
         verified_signature_trees: BTreeMap::new(),
         verified_signature_tree_hashes: BTreeMap::new(),
@@ -1780,6 +1786,7 @@ pub fn init_quorum(quorum: u32, peers: &[PubKey], self_key: &PubKey) -> TempQuor
 }
 
 pub fn init_consensus(peers: Vec<BTreeMap<PubKey, NodeType>>, self_key: &PubKey) -> TempConsensus {
+    let round_capacity = peers.len();
     TempConsensus {
         self_key: *self_key,
         round: 0,
@@ -1787,7 +1794,7 @@ pub fn init_consensus(peers: Vec<BTreeMap<PubKey, NodeType>>, self_key: &PubKey)
         log: ConsensusMessageLog {
             mailbox: HashMap::new(),
         },
-        quorum: HashMap::new(),
+        quorum: HashMap::with_capacity(round_capacity),
         round_skip_votes: BTreeMap::new(),
         round_skip_certificates: BTreeMap::new(),
         round_skip_manifests: BTreeMap::new(),
