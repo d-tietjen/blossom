@@ -310,6 +310,12 @@ pub(crate) async fn broadcast_wire_request_pooled_traced(
             .map(|trace| (sink, trace))
     });
     let trace = trace.as_ref().map(|(sink, trace)| (*sink, trace));
+    let bundled_envelopes = match &request {
+        WireRequest::VerifiedViews(envelopes) if trace.is_some() && envelopes.len() > 1 => {
+            envelopes.as_slice()
+        }
+        _ => &[],
+    };
     let started = trace.and_then(|(sink, _)| sink.epoch_trace_start());
     let frame = EncodedFrame::encode_wire_request(&request)?;
     let count = targets.len();
@@ -335,6 +341,20 @@ pub(crate) async fn broadcast_wire_request_pooled_traced(
                         event.attempt = Some(attempt);
                         event.outcome = outcome;
                     });
+                    if sending {
+                        for envelope in bundled_envelopes {
+                            let message = FanoutTrace::verified_view(envelope);
+                            sink.trace_epoch(
+                                &message.target,
+                                EpochTraceStage::PeerMessage,
+                                |event| {
+                                    message.fields(event);
+                                    event.peer = Some(service.public_key);
+                                    event.attempt = Some(attempt);
+                                },
+                            );
+                        }
+                    }
                 };
                 client
                     .request_frame_observed(&service, &frame, PeerIoTrace(Some(&record)))
@@ -406,31 +426,7 @@ impl FanoutTrace {
                 (&started.header, "epoch_started", None, None)
             }
             WireRequest::VerifiedViews(envelopes) => {
-                let envelope = envelopes.first()?;
-                let (message, candidate) = match envelope {
-                    ViewEnvelope::ViewChange { .. } => ("view_change", None),
-                    ViewEnvelope::Proposal(proposal) => {
-                        ("view_proposal", Some(proposal.vote.candidate))
-                    }
-                    ViewEnvelope::Prepare { vote, .. } => ("view_prepare", Some(vote.candidate)),
-                    ViewEnvelope::Commit { vote, .. } => ("view_commit", Some(vote.candidate)),
-                    ViewEnvelope::Decision { proof, .. } => {
-                        ("view_decision", Some(proof.vote.candidate))
-                    }
-                    ViewEnvelope::Portable { commit, .. } => {
-                        ("view_portable", commit.body.epoch_hash)
-                    }
-                };
-                return Some(Self {
-                    target: envelope.epoch().clone(),
-                    round: None,
-                    view: (!matches!(envelope, ViewEnvelope::Portable { .. }))
-                        .then(|| envelope.view()),
-                    message,
-                    candidate,
-                    digest: None,
-                    writer_blocks: None,
-                });
+                return envelopes.first().map(Self::verified_view);
             }
             _ => return None,
         };
@@ -449,6 +445,30 @@ impl FanoutTrace {
         })
     }
 
+    fn verified_view(envelope: &ViewEnvelope) -> Self {
+        let (message, candidate) = match envelope {
+            ViewEnvelope::ViewChange { .. } => ("view_change", None),
+            ViewEnvelope::Proposal(proposal) => ("view_proposal", Some(proposal.vote.candidate)),
+            ViewEnvelope::Prepare { vote, .. } => ("view_prepare", Some(vote.candidate)),
+            ViewEnvelope::Commit { vote, .. } => ("view_commit", Some(vote.candidate)),
+            ViewEnvelope::Decision { proof, .. } => ("view_decision", Some(proof.vote.candidate)),
+            ViewEnvelope::Portable { commit, .. } => ("view_portable", commit.body.epoch_hash),
+        };
+        let (round, view) = match envelope {
+            ViewEnvelope::Portable { commit, .. } => (Some(commit.header.round), None),
+            _ => (None, Some(envelope.view())),
+        };
+        Self {
+            target: envelope.epoch().clone(),
+            round,
+            view,
+            message,
+            candidate,
+            digest: None,
+            writer_blocks: None,
+        }
+    }
+
     fn fields(&self, event: &mut EpochTraceEvent) {
         event.topology_round = self.round;
         event.view = self.view;
@@ -461,10 +481,11 @@ impl FanoutTrace {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blossom::{EpochStarted, EpochStartedBody, Header};
+    use crate::blossom::{Commit, CommitBody, EpochStarted, EpochStartedBody, Header};
     use crate::crypto::Keypair;
     use crate::nonce::Nonce;
     use crate::telemetry::EpochTraceSink;
+    use crate::verified_view::{ViewQuorum, ViewVote};
     use crate::wire::{read_wire_request_frame_optional, write_wire_response};
     use std::sync::Mutex;
     use tokio::net::TcpListener;
@@ -623,6 +644,102 @@ mod tests {
                 && event.outcome == Some("interrupted")
                 && event.started_at.is_some()
         }));
+    }
+
+    #[tokio::test]
+    async fn traced_fanout_accounts_for_both_messages_in_one_transport_frame() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = Service::new(
+            ServiceKind::Consensus,
+            Keypair::generate().public,
+            "tcp",
+            "127.0.0.1",
+            listener.local_addr().unwrap().port(),
+        );
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let frame = read_wire_request_frame_optional(&mut stream).await.unwrap();
+            assert!(matches!(
+                frame,
+                Some(crate::wire::WireRequestFrame::Request(WireRequest::VerifiedViews(envelopes)))
+                if matches!(envelopes.as_slice(), [ViewEnvelope::Decision { .. }, ViewEnvelope::Portable { .. }])
+            ));
+            write_wire_response(&mut stream, &WireResponse::Ok)
+                .await
+                .unwrap();
+        });
+        let target = EpochTarget {
+            group_id: ConsensusGroupId::default(),
+            last_epoch: HashType::default(),
+            nonce: Nonce::new(2),
+        };
+        let candidate = HashType::hash(b"candidate");
+        let request = WireRequest::VerifiedViews(vec![
+            ViewEnvelope::Decision {
+                proof: ViewQuorum {
+                    vote: ViewVote {
+                        epoch: target.clone(),
+                        view: 3,
+                        candidate,
+                    },
+                    signatures: BTreeMap::new(),
+                },
+                blocks: BTreeMap::new(),
+            },
+            ViewEnvelope::Portable {
+                epoch: target.clone(),
+                commit: Commit {
+                    header: Header {
+                        nonce: target.nonce,
+                        round: 1,
+                        ..Header::default()
+                    },
+                    body: CommitBody {
+                        epoch_hash: Some(candidate),
+                        ..CommitBody::default()
+                    },
+                },
+            },
+        ]);
+        let recorder = Arc::new(TraceEvents::default());
+        let telemetry = TelemetryHandle::default().with_epoch_trace_sink(recorder.clone());
+        let client = TcpServiceClient::new();
+        let report = broadcast_wire_request_pooled_traced(
+            request,
+            vec![peer.clone()],
+            &client,
+            Some((&telemetry, target.group_id)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.accepted(), 1);
+        server.await.unwrap();
+        let events = recorder.0.lock().unwrap();
+        let messages: Vec<_> = events
+            .iter()
+            .filter(|event| event.stage == EpochTraceStage::PeerMessage)
+            .collect();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].message, Some("view_decision"));
+        assert_eq!(messages[0].view, Some(3));
+        assert_eq!(messages[1].message, Some("view_portable"));
+        assert_eq!(messages[1].topology_round, Some(1));
+        assert!(messages.iter().all(|event| event.target == target
+            && event.peer == Some(peer.public_key)
+            && event.attempt == Some(1)
+            && event.candidate == Some(candidate)
+            && event.started_at.is_none()
+            && event.bytes.is_none()));
+        for stage in [
+            EpochTraceStage::PeerRequest,
+            EpochTraceStage::PeerWrite,
+            EpochTraceStage::PeerRead,
+        ] {
+            assert_eq!(
+                events.iter().filter(|event| event.stage == stage).count(),
+                1
+            );
+        }
     }
 
     #[test]
