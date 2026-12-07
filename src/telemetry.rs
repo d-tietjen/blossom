@@ -25,6 +25,7 @@ use crate::crypto::PubKey;
 use crate::group::ConsensusGroupId;
 use crate::hash::HashType;
 use crate::nonce::Nonce;
+use crate::runtime::EpochTarget;
 
 pub const TELEMETRY_SCHEMA_VERSION: u16 = 1;
 
@@ -243,10 +244,85 @@ pub trait TelemetrySink: Send + Sync + 'static {
     fn record(&self, event: TelemetryEvent);
 }
 
+/// Observations along the verified epoch path. Their names are stable telemetry keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EpochTraceStage {
+    WriterDispatch,
+    WriterAccepted,
+    PrefillWait,
+    PrefillActivated,
+    ViewChange,
+    CandidateWait,
+    CandidateValidation,
+    ViewVoteAccepted,
+    PrepareQuorum,
+    CommitQuorum,
+    PortableQuorum,
+    PeerSend,
+    PeerRequest,
+    FanoutComplete,
+    CertificateInstalled,
+}
+
+impl EpochTraceStage {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WriterDispatch => "writer_dispatch",
+            Self::WriterAccepted => "writer_accepted",
+            Self::PrefillWait => "prefill_wait",
+            Self::PrefillActivated => "prefill_activated",
+            Self::ViewChange => "view_change",
+            Self::CandidateWait => "candidate_wait",
+            Self::CandidateValidation => "candidate_validation",
+            Self::ViewVoteAccepted => "view_vote_accepted",
+            Self::PrepareQuorum => "prepare_quorum",
+            Self::CommitQuorum => "commit_quorum",
+            Self::PortableQuorum => "portable_quorum",
+            Self::PeerSend => "peer_send",
+            Self::PeerRequest => "peer_request",
+            Self::FanoutComplete => "fanout_complete",
+            Self::CertificateInstalled => "certificate_installed",
+        }
+    }
+}
+
+/// A local observation. `Instant`s can be compared to other local observations
+/// within the same process, including those recorded by the embedding application.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct EpochTraceEvent {
+    pub target: EpochTarget,
+    pub stage: EpochTraceStage,
+    pub at: Instant,
+    pub started_at: Option<Instant>,
+    pub topology_round: Option<u8>,
+    pub view: Option<u64>,
+    pub candidate: Option<HashType>,
+    pub peer: Option<PubKey>,
+    pub bytes: Option<usize>,
+    pub received: Option<usize>,
+    pub required: Option<usize>,
+    pub outcome: Option<&'static str>,
+    pub message: Option<&'static str>,
+    /// Existing authenticated message commitment, when the message carries one.
+    pub message_digest: Option<HashType>,
+    /// Ordinal of the write attempt within one pooled request, when known.
+    pub attempt: Option<usize>,
+}
+
+/// Opt-in epoch observations. Calls may originate inside consensus locks and on
+/// I/O tasks. Implementations must return promptly, use bounded nonblocking
+/// buffering, and avoid re-entering the Blossom runtime.
+pub trait EpochTraceSink: Send + Sync + 'static {
+    fn record(&self, event: EpochTraceEvent);
+}
+
 #[derive(Clone)]
 pub struct TelemetryHandle {
     sink: Arc<dyn TelemetrySink>,
     enabled: bool,
+    epoch_trace_sink: Option<Arc<dyn EpochTraceSink>>,
 }
 
 impl TelemetryHandle {
@@ -254,6 +330,50 @@ impl TelemetryHandle {
         Self {
             sink,
             enabled: true,
+            epoch_trace_sink: None,
+        }
+    }
+
+    /// Attaches consensus timing independently of the structured telemetry sink.
+    pub fn with_epoch_trace_sink(mut self, sink: Arc<dyn EpochTraceSink>) -> Self {
+        self.epoch_trace_sink = Some(sink);
+        self
+    }
+
+    pub(crate) fn epoch_trace_start(&self) -> Option<Instant> {
+        self.epoch_trace_sink.as_ref().map(|_| Instant::now())
+    }
+
+    pub(crate) fn epoch_trace_enabled(&self) -> bool {
+        self.epoch_trace_sink.is_some()
+    }
+
+    pub(crate) fn trace_epoch(
+        &self,
+        target: &EpochTarget,
+        stage: EpochTraceStage,
+        fields: impl FnOnce(&mut EpochTraceEvent),
+    ) {
+        if let Some(sink) = &self.epoch_trace_sink {
+            let mut event = EpochTraceEvent {
+                target: target.clone(),
+                stage,
+                at: Instant::now(),
+                started_at: None,
+                topology_round: None,
+                view: None,
+                candidate: None,
+                peer: None,
+                bytes: None,
+                received: None,
+                required: None,
+                outcome: None,
+                message: None,
+                message_digest: None,
+                attempt: None,
+            };
+            fields(&mut event);
+            sink.record(event);
         }
     }
 
@@ -402,6 +522,7 @@ impl Default for TelemetryHandle {
         Self {
             sink: Arc::new(NoopTelemetrySink),
             enabled: false,
+            epoch_trace_sink: None,
         }
     }
 }

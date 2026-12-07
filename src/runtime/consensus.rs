@@ -1,6 +1,7 @@
 //! Local consensus production, fan-out planning, and stage progression.
 
 use super::*;
+use crate::telemetry::EpochTraceStage;
 
 impl NodeRuntime {
     /// Resolves a fan-out strategy into validated destination services.
@@ -296,10 +297,11 @@ impl NodeRuntime {
             .retain(|service| pending_recipients.contains(&service.public_key));
         plan.missing_services
             .retain(|recipient| pending_recipients.contains(recipient));
-        let broadcast = broadcast_wire_request_pooled(
+        let broadcast = crate::overlay::broadcast_wire_request_pooled_traced(
             WireRequest::PrefillDispatch(dispatch.clone()),
             plan.services.clone(),
             &self.inner.network_client,
+            Some((&self.inner.telemetry, self.inner.group_id)),
         )
         .await?;
         {
@@ -404,21 +406,40 @@ impl NodeRuntime {
         }
 
         let status = self.prefill_stage_status()?;
-        if !status.ready()
-            && !(self.uses_verified_views()
-                && status.recorded_senders.contains(&status.self_key)
-                && self
-                    .inner
-                    .prefill_dispatch_retry
-                    .read()
-                    .expect("prefill retry lock poisoned")
-                    .as_ref()
-                    .is_some_and(|retry| {
-                        retry.dispatch.header.nonce == status.target.nonce
-                            && retry.dispatch.header.last_epoch == status.target.last_epoch
-                            && retry.started_at.elapsed() >= std::time::Duration::from_millis(250)
-                    }))
+        let ready = status.ready();
+        let partial_since = if !ready
+            && self.uses_verified_views()
+            && status.recorded_senders.contains(&status.self_key)
         {
+            self.inner
+                .prefill_dispatch_retry
+                .read()
+                .expect("prefill retry lock poisoned")
+                .as_ref()
+                .filter(|retry| {
+                    retry.dispatch.header.nonce == status.target.nonce
+                        && retry.dispatch.header.last_epoch == status.target.last_epoch
+                })
+                .map(|retry| retry.started_at)
+        } else {
+            None
+        };
+        if !ready
+            && !partial_since
+                .is_some_and(|started| started.elapsed() >= std::time::Duration::from_millis(250))
+        {
+            self.inner.telemetry.trace_epoch(
+                &status.target,
+                EpochTraceStage::PrefillWait,
+                |event| {
+                    event.started_at = partial_since;
+                    event.topology_round = Some(0);
+                    event.required = Some(status.expected_senders.len());
+                    event.received =
+                        Some(status.expected_senders.len() - status.missing_senders.len());
+                    event.outcome = Some("awaiting_writers");
+                },
+            );
             return Ok(false);
         }
 
@@ -426,6 +447,22 @@ impl NodeRuntime {
         let consensus = state.get_mut_consensus(&status.target.last_epoch, status.target.nonce);
         if consensus.peers.len() > 1 && consensus.round == 0 {
             consensus.round = 1;
+            self.inner.telemetry.trace_epoch(
+                &status.target,
+                EpochTraceStage::PrefillActivated,
+                |event| {
+                    event.started_at = partial_since;
+                    event.topology_round = Some(1);
+                    event.required = Some(status.expected_senders.len());
+                    event.received =
+                        Some(status.expected_senders.len() - status.missing_senders.len());
+                    event.outcome = Some(if ready {
+                        "complete"
+                    } else {
+                        "partial_grace_elapsed"
+                    });
+                },
+            );
         }
         Ok(true)
     }
@@ -1838,6 +1875,14 @@ impl NodeRuntime {
         record_verified_dispatch_blocks(quorum, dispatch.body.blocks.clone());
         quorum.local_dispatch = Some(dispatch.clone());
         quorum.dispatch_retry = false;
+        drop(state);
+        self.trace_writer_accepted(
+            &dispatch.header,
+            dispatch.body.blocks_hash,
+            dispatch.body.blocks.len(),
+            None,
+            "local_dispatch",
+        );
         Ok(())
     }
 }

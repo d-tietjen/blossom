@@ -1,6 +1,7 @@
 //! Durable snapshots, certified epoch catch-up, and block/manifest repair.
 
 use super::*;
+use crate::telemetry::EpochTraceStage;
 
 impl NodeRuntime {
     /// Returns a clone of the complete locally retained epoch chain.
@@ -391,9 +392,45 @@ impl NodeRuntime {
         }
         self.prepare_bounded_epoch_ingress(&mut state, suffix.epochs.len())?;
         self.append_verified_epochs(&state.epochchain, &suffix.epochs)?;
+        let first_installed = state.epochchain.epochchain.len();
         state.epochchain.epochchain.extend(suffix.epochs);
+        if self.inner.telemetry.epoch_trace_enabled() {
+            let source = if skip_expired_anchor {
+                "archive_catch_up"
+            } else {
+                "peer_catch_up"
+            };
+            for epoch in &state.epochchain.epochchain[first_installed..] {
+                self.trace_certificate_installed(epoch, source, None);
+            }
+        }
         drop(state);
         self.finish_certified_epoch_install()
+    }
+
+    pub(super) fn trace_certificate_installed(
+        &self,
+        epoch: &Epoch,
+        source: &'static str,
+        view: Option<u64>,
+    ) {
+        if !self.inner.telemetry.epoch_trace_enabled() {
+            return;
+        }
+        let target = EpochTarget {
+            group_id: epoch.body.group_id,
+            last_epoch: epoch.body.last_epoch,
+            nonce: epoch.body.nonce,
+        };
+        self.inner
+            .telemetry
+            .trace_epoch(&target, EpochTraceStage::CertificateInstalled, |event| {
+                event.view = view;
+                event.candidate = Some(epoch.hash);
+                event.received = Some(epoch.signatures.len());
+                event.message = Some(source);
+                event.outcome = Some("installed");
+            });
     }
 
     pub(super) fn finish_certified_epoch_install(&self) -> Result<bool> {

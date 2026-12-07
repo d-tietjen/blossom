@@ -173,9 +173,18 @@ impl TcpServiceClient {
         service: &Service,
         frame: &EncodedFrame,
     ) -> Result<WireResponse> {
+        self.request_frame_observed(service, frame, |_| {}).await
+    }
+
+    pub(crate) async fn request_frame_observed(
+        &self,
+        service: &Service,
+        frame: &EncodedFrame,
+        before_write: impl FnMut(usize),
+    ) -> Result<WireResponse> {
         tokio::time::timeout(
             self.request_timeout,
-            self.request_frame_inner(service, frame),
+            self.request_frame_inner(service, frame, before_write),
         )
         .await
         .map_err(|_| {
@@ -189,11 +198,13 @@ impl TcpServiceClient {
         &self,
         service: &Service,
         frame: &EncodedFrame,
+        mut before_write: impl FnMut(usize),
     ) -> Result<WireResponse> {
         let pool_key = self.pool_key(service);
         let connection = self.connection(service, &pool_key).await?;
         let response = {
             let mut connection = connection.connection.lock().await;
+            before_write(1);
             connection.request_frame(frame).await
         };
         match response {
@@ -203,6 +214,7 @@ impl TcpServiceClient {
                 drop(connection);
                 let replacement = self.connection(service, &pool_key).await?;
                 let mut replacement = replacement.connection.lock().await;
+                before_write(2);
                 replacement.request_frame(frame).await.map_err(|second_error| {
                     BlossomError::ExternalService(format!("persistent request failed ({first_error}); reconnect failed ({second_error})"))
                 })

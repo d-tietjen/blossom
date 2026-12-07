@@ -18,7 +18,7 @@ use crate::error::{BlossomError, Result};
 use crate::group::ConsensusGroupId;
 use crate::hash::HashType;
 use crate::messages::Msg;
-use crate::overlay::{BroadcastReceipt, BroadcastReport};
+use crate::overlay::{BroadcastReceipt, BroadcastReport, broadcast_wire_request_pooled_traced};
 use crate::runtime::{EpochTarget, MultiGroupRuntime, NodeRuntime};
 use crate::service_client::TcpServiceClient;
 use crate::verified_view::envelope::ViewEnvelope;
@@ -1110,23 +1110,15 @@ impl TcpNode {
         targets: Vec<Service>,
         request: WireRequest,
     ) -> Result<BroadcastReport> {
-        let frame = EncodedFrame::encode_wire_request(&request)?;
-        let requests = targets.into_iter().map(|service| {
-            let client = self.services.clone();
-            let frame = frame.clone();
-            async move {
-                let response = client.request_frame(&service, &frame).await;
-                BroadcastReceipt {
-                    target: service.public_key,
-                    service,
-                    response,
-                }
-            }
-        });
         // Own every future in this call. Cancellation closes in-flight sockets
         // instead of detaching spawned requests; input receipt order is stable.
-        let receipts = futures_util::future::join_all(requests).await;
-        Ok(BroadcastReport { receipts })
+        broadcast_wire_request_pooled_traced(
+            request,
+            targets,
+            &self.services,
+            Some((&self.runtime.telemetry(), self.runtime.group_id())),
+        )
+        .await
     }
 
     pub async fn handle_connection(&self, stream: TcpStream) -> Result<()> {

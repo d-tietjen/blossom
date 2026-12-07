@@ -1,11 +1,15 @@
 //! Inbound message authentication, validation, buffering, and dispatch.
 
 use super::*;
+use crate::telemetry::EpochTraceStage;
 
 impl NodeRuntime {
     /// Validates and applies one inbound consensus protocol message.
     pub fn receive_message(&self, message: Msg) -> Result<MessageReceipt> {
         let span = self.start_telemetry_span(message_telemetry_meta(&message));
+        let started = matches!(&message, Msg::Dispatch(_))
+            .then(|| self.inner.telemetry.epoch_trace_start())
+            .flatten();
         let result = (|| {
             self.ensure_consensus_mode("receive consensus message")?;
             if self.uses_verified_views()
@@ -41,6 +45,8 @@ impl NodeRuntime {
                     self.verify_dispatch_payload(&message.header, &message.body)?;
                     let header = message.header.clone();
                     let verified_blocks = message.body.blocks.clone();
+                    let blocks = verified_blocks.len();
+                    let digest = message.body.blocks_hash;
                     self.persist_blocks_if_configured(verified_blocks.values())?;
                     let mut state = self.inner.state.write().expect("state lock poisoned");
                     message.try_accept_into_state(&mut state)?;
@@ -50,6 +56,8 @@ impl NodeRuntime {
                     if self.inner.trust_mode.is_trusted() {
                         quorum.activate_pending_trusted_messages()?;
                     }
+                    drop(state);
+                    self.trace_writer_accepted(&header, digest, blocks, started, "round_dispatch");
                     Ok(MessageReceipt::accepted("dispatch"))
                 }
                 Msg::EchoResponse(message) => self.receive_echo_response(message),
@@ -246,6 +254,7 @@ impl NodeRuntime {
 
     /// Validates and buffers a dispatch for the next consensus epoch.
     pub fn receive_prefill_dispatch(&self, dispatch: Dispatch) -> Result<MessageReceipt> {
+        let started = self.inner.telemetry.epoch_trace_start();
         let span = self.start_telemetry_span(header_telemetry_meta(
             "prefill_dispatch",
             "receive_prefill_dispatch",
@@ -273,7 +282,15 @@ impl NodeRuntime {
             self.verify_dispatch_payload(&dispatch.header, &dispatch.body)?;
             self.persist_blocks_if_configured(dispatch.body.blocks.values())?;
             let mut state = self.inner.state.write().expect("state lock poisoned");
-            state.record_prefill_dispatch(&dispatch)?;
+            let blocks = state.record_prefill_dispatch(&dispatch)?;
+            drop(state);
+            self.trace_writer_accepted(
+                &dispatch.header,
+                dispatch.body.blocks_hash,
+                blocks,
+                started,
+                "prefill_dispatch",
+            );
             Ok(MessageReceipt::accepted("prefill_dispatch"))
         })();
         self.finish_telemetry_span(span, &result);
@@ -282,6 +299,7 @@ impl NodeRuntime {
 
     /// Validates and applies a low-latency dispatch hint.
     pub fn receive_hot_dispatch(&self, message: HotDispatch) -> Result<MessageReceipt> {
+        let started = self.inner.telemetry.epoch_trace_start();
         let span = self.start_telemetry_span(header_telemetry_meta(
             "dispatch",
             "hot_dispatch_received",
@@ -359,13 +377,51 @@ impl NodeRuntime {
             )?;
             quorum.msg_matrix.update_dispatch_received(true, sender);
             let verified_blocks = decoded_message.body.blocks;
+            let blocks = verified_blocks.len();
             record_verified_dispatch_blocks(quorum, verified_blocks);
             quorum.received_dispatch_identities.insert(sender, identity);
             quorum.received_dispatches.push(sender);
+            drop(state);
+            self.trace_writer_accepted(
+                &decoded_message.header,
+                decoded_message.body.blocks_hash,
+                blocks,
+                started,
+                "hot_dispatch",
+            );
             Ok(MessageReceipt::accepted("dispatch"))
         })();
         self.finish_telemetry_span(span, &result);
         result
+    }
+
+    pub(super) fn trace_writer_accepted(
+        &self,
+        header: &Header,
+        digest: HashType,
+        blocks: usize,
+        started: Option<std::time::Instant>,
+        message: &'static str,
+    ) {
+        if !self.inner.telemetry.epoch_trace_enabled() {
+            return;
+        }
+        let target = EpochTarget {
+            group_id: self.inner.group_id,
+            last_epoch: header.last_epoch,
+            nonce: header.nonce,
+        };
+        self.inner
+            .telemetry
+            .trace_epoch(&target, EpochTraceStage::WriterAccepted, |event| {
+                event.started_at = started;
+                event.topology_round = Some(header.round);
+                event.peer = Some(header.sender);
+                event.received = Some(blocks);
+                event.outcome = Some("accepted");
+                event.message = Some(message);
+                event.message_digest = Some(digest);
+            });
     }
 
     pub(super) fn receive_echo_request(&self, message: EchoRequest) -> Result<MessageReceipt> {

@@ -268,6 +268,8 @@ impl NodeRuntime {
     pub(super) fn install_verified_view_epoch(
         &self,
         certified: CertifiedViewEpoch,
+        source: &'static str,
+        view: Option<u64>,
     ) -> Result<bool> {
         if self.inner.bounded_verified_history.is_some()
             && self
@@ -300,6 +302,9 @@ impl NodeRuntime {
                 .append_certified_view(&state.epochchain.epochchain, &certified, policy)?;
         }
         state.epochchain.epochchain.push(certified.epoch);
+        if let Some(epoch) = state.epochchain.epochchain.last() {
+            self.trace_certificate_installed(epoch, source, view);
+        }
         drop(state);
         self.finish_certified_epoch_install()
     }
@@ -587,7 +592,7 @@ mod tests {
         let worker_runtime = runtime.clone();
         let installer = std::thread::spawn(move || {
             let result = worker_runtime
-                .install_verified_view_epoch(certified)
+                .install_verified_view_epoch(certified, "test", None)
                 .and_then(|first| {
                     worker_runtime
                         .catch_up_certified_suffix(suffix)
@@ -920,8 +925,16 @@ mod tests {
         .unwrap();
         let expected = borsh::to_vec(&reference).unwrap();
         assert_eq!(borsh::to_vec(certified.epoch()).unwrap(), expected);
-        assert!(runtime.install_verified_view_epoch(certified).unwrap());
-        assert!(!runtime.install_verified_view_epoch(duplicate).unwrap());
+        assert!(
+            runtime
+                .install_verified_view_epoch(certified, "test", None)
+                .unwrap()
+        );
+        assert!(
+            !runtime
+                .install_verified_view_epoch(duplicate, "test", None)
+                .unwrap()
+        );
         assert!(matches!(
             runtime.reserve_verified_view_commit(&decision),
             Err(BlossomError::InvalidEpochNonce)
@@ -936,9 +949,23 @@ mod tests {
 
     #[test]
     fn verified_view_tick_builds_and_installs_a_local_candidate() {
+        use crate::telemetry::{EpochTraceEvent, EpochTraceSink, EpochTraceStage};
+
+        #[derive(Default)]
+        struct Trace(Mutex<Vec<EpochTraceEvent>>);
+
+        impl EpochTraceSink for Trace {
+            fn record(&self, event: EpochTraceEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
         let directory = tempfile::tempdir().unwrap();
         let identity = NodeIdentity::generate("tcp", "127.0.0.1", 8080);
-        let runtime = NodeRuntime::try_new(config(directory.path(), identity)).unwrap();
+        let trace = Arc::new(Trace::default());
+        let mut config = config(directory.path(), identity);
+        config.telemetry = config.telemetry.with_epoch_trace_sink(trace.clone());
+        let runtime = NodeRuntime::try_new(config).unwrap();
         let target = runtime.next_epoch_target().unwrap();
         let mut block = Block::empty_with_nonce(target.nonce);
         block.body.last_epoch = target.last_epoch;
@@ -963,5 +990,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(*runtime.subscribe_epoch_commits().borrow(), target.nonce);
+
+        let observed = trace.0.lock().unwrap();
+        let milestones = [
+            EpochTraceStage::WriterAccepted,
+            EpochTraceStage::CandidateValidation,
+            EpochTraceStage::PrepareQuorum,
+            EpochTraceStage::CommitQuorum,
+            EpochTraceStage::PortableQuorum,
+            EpochTraceStage::CertificateInstalled,
+        ];
+        let epochs = observed
+            .iter()
+            .filter(|event| milestones.contains(&event.stage))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            epochs.iter().map(|event| event.stage).collect::<Vec<_>>(),
+            milestones
+        );
+        assert!(epochs.iter().all(|event| event.target == target));
+        assert!(epochs.windows(2).all(|pair| pair[0].at <= pair[1].at));
+        assert!(
+            epochs[1]
+                .started_at
+                .is_some_and(|started| started <= epochs[1].at)
+        );
+        assert_eq!(epochs[0].message, Some("local_dispatch"));
+        assert_eq!(epochs[5].candidate, Some(committed.hash));
+        assert_eq!(epochs[5].message, Some("verified_view_tick"));
     }
 }
