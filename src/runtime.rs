@@ -117,6 +117,7 @@ mod verified_view_log;
 mod verified_vote;
 
 pub use multi_group::MultiGroupRuntime;
+pub use verified_epochs::{ColdEpochStore, VerifiedEpochArchiveReader};
 
 #[derive(Debug, Clone)]
 /// Configuration used to construct one [`NodeRuntime`].
@@ -156,6 +157,7 @@ pub struct RuntimeConfig {
     pub trusted_epoch_log_path: Option<PathBuf>,
     verified_vote_log_path: Option<PathBuf>,
     verified_epoch_log_path: Option<PathBuf>,
+    cold_epoch_store: Option<Arc<dyn ColdEpochStore>>,
     background_verified_storage: Option<NonZeroU64>,
     bounded_verified_history: Option<NonZeroUsize>,
     verified_view_log: Option<(PathBuf, std::time::Duration)>,
@@ -186,6 +188,7 @@ impl RuntimeConfig {
             trusted_epoch_log_path: None,
             verified_vote_log_path: None,
             verified_epoch_log_path: None,
+            cold_epoch_store: None,
             background_verified_storage: None,
             bounded_verified_history: None,
             verified_view_log: None,
@@ -298,6 +301,7 @@ impl RuntimeConfig {
             trusted_epoch_log_path: None,
             verified_vote_log_path: None,
             verified_epoch_log_path: None,
+            cold_epoch_store: None,
             background_verified_storage: None,
             bounded_verified_history: None,
             verified_view_log: None,
@@ -341,6 +345,15 @@ impl RuntimeConfig {
     /// on each commit. Explicit JSON exports remain available.
     pub fn with_verified_epoch_log_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.verified_epoch_log_path = Some(path.into());
+        self
+    }
+
+    /// Configures optional cold storage for an existing background verified archive.
+    ///
+    /// The application drives eviction through [`NodeRuntime::offload_verified_epochs`].
+    /// Retention and backend availability do not gate the archive flush.
+    pub fn with_cold_epoch_store(mut self, store: Arc<dyn ColdEpochStore>) -> Self {
+        self.cold_epoch_store = Some(store);
         self
     }
 

@@ -884,6 +884,11 @@ impl NodeRuntime {
                 "bounded verified history requires at least two resident epochs and confirmed-only background verified storage".into(),
             ));
         }
+        if config.cold_epoch_store.is_some() && config.background_verified_storage.is_none() {
+            return Err(BlossomError::InvalidConfiguration(
+                "cold epochs require background verified storage".into(),
+            ));
+        }
         let signer = config.self_node.signer().ok();
         config.self_node = config.self_node.public_only();
         let requested_group_id = config.group_id;
@@ -960,6 +965,7 @@ impl NodeRuntime {
                 config.epochchain.take(),
                 config.consensus_node_removal_policy,
                 config.bounded_verified_history,
+                config.cold_epoch_store.take(),
             )?;
             if activation.is_none() {
                 reject_background_signer_guard(&path)?;
