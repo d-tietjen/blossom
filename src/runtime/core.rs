@@ -1292,6 +1292,13 @@ impl NodeRuntime {
         } else {
             None
         };
+        if config.verified_view_writer_validation.is_some()
+            && (verified_views.is_none() || config.verified_view_writer_limits_before.is_none())
+        {
+            return Err(BlossomError::InvalidConfiguration(
+                "writer validation requires verified views and scheduled writer limits".into(),
+            ));
+        }
         let confirmed_only_signer = activation
             .map(|activation| {
                 let signer = activation.finish(committed_nonce)?;
@@ -1346,6 +1353,7 @@ impl NodeRuntime {
                 verified_view_writer_payload_limit: config.verified_view_writer_payload_limit,
                 verified_view_writer_block_byte_limit: config.verified_view_writer_block_byte_limit,
                 verified_view_writer_limits_before: config.verified_view_writer_limits_before,
+                verified_view_writer_validation: config.verified_view_writer_validation,
                 verified_epoch_size_limits: size_limits,
                 durable_block_store,
                 trusted_epoch_log,

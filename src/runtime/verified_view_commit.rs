@@ -437,6 +437,12 @@ impl NodeRuntime {
                 "verified view block exceeds the {limit}-byte writer block limit"
             )));
         }
+        if let Some(validate) = self.inner.verified_view_writer_validation
+            && let Some((activation, _, _)) = self.inner.verified_view_writer_limits_before
+            && block.body.nonce >= activation
+        {
+            validate(block)?;
+        }
         Ok(())
     }
 }
@@ -1020,11 +1026,18 @@ mod tests {
     fn verified_view_writer_limits_change_at_the_configured_nonce() {
         let directory = tempfile::tempdir().unwrap();
         let identity = NodeIdentity::generate("tcp", "127.0.0.1", 8080);
+        fn validate_writer(block: &Block) -> Result<()> {
+            if block.body.txs[0].payload_len() == 32 {
+                return Err(BlossomError::WireProtocol("invalid writer payload".into()));
+            }
+            Ok(())
+        }
         let runtime = NodeRuntime::try_new(
             config(directory.path(), identity)
                 .with_verified_view_writer_payload_limit(128)
                 .with_verified_view_writer_block_byte_limit(32 * 1024)
-                .with_verified_view_writer_limits_before(Nonce::new(2), 32, 32 * 1024),
+                .with_verified_view_writer_limits_before(Nonce::new(2), 32, 32 * 1024)
+                .with_verified_view_writer_validation(validate_writer),
         )
         .unwrap();
         let block = |target: &EpochTarget, length| {
@@ -1045,6 +1058,10 @@ mod tests {
 
         let activation = runtime.next_epoch_target().unwrap();
         assert_eq!(activation.nonce, Nonce::new(2));
+        assert!(matches!(
+            runtime.submit_local_block(block(&activation, 32)),
+            Err(BlossomError::WireProtocol(message)) if message == "invalid writer payload"
+        ));
         runtime.submit_local_block(block(&activation, 64)).unwrap();
         runtime.try_produce_dispatch(0).unwrap().unwrap();
         runtime.tick_verified_views().unwrap();

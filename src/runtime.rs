@@ -183,6 +183,7 @@ pub struct RuntimeConfig {
     verified_view_writer_payload_limit: Option<usize>,
     verified_view_writer_block_byte_limit: Option<usize>,
     verified_view_writer_limits_before: Option<(Nonce, usize, usize)>,
+    verified_view_writer_validation: Option<fn(&Block) -> Result<()>>,
     verified_epoch_size_limits: Option<VerifiedEpochSizeLimits>,
     membership_lease_watermarks: BTreeMap<MembershipLeaseChallenge, MembershipLeaseWatermark>,
 }
@@ -216,6 +217,7 @@ impl RuntimeConfig {
             verified_view_writer_payload_limit: None,
             verified_view_writer_block_byte_limit: None,
             verified_view_writer_limits_before: None,
+            verified_view_writer_validation: None,
             verified_epoch_size_limits: None,
             membership_lease_watermarks: BTreeMap::new(),
         }
@@ -331,6 +333,7 @@ impl RuntimeConfig {
             verified_view_writer_payload_limit: None,
             verified_view_writer_block_byte_limit: None,
             verified_view_writer_limits_before: None,
+            verified_view_writer_validation: None,
             verified_epoch_size_limits: None,
             membership_lease_watermarks,
         })
@@ -470,6 +473,17 @@ impl RuntimeConfig {
         self
     }
 
+    /// Checks application-defined writer framing before verified-view signatures.
+    /// Applies from the nonce set by [Self::with_verified_view_writer_limits_before].
+    /// Every validator must use the same deterministic, read-only check.
+    pub fn with_verified_view_writer_validation(
+        mut self,
+        validate: fn(&Block) -> Result<()>,
+    ) -> Self {
+        self.verified_view_writer_validation = Some(validate);
+        self
+    }
+
     /// Sets bounded signing-candidate and durable-record capacities for verified epochs.
     /// Both must fit the configured Blossom peer frame and may not exceed 128 MiB.
     /// A certified record's limit must leave room for the archive response envelope.
@@ -567,6 +581,7 @@ struct RuntimeInner {
     verified_view_writer_payload_limit: Option<usize>,
     verified_view_writer_block_byte_limit: Option<usize>,
     verified_view_writer_limits_before: Option<(Nonce, usize, usize)>,
+    verified_view_writer_validation: Option<fn(&Block) -> Result<()>>,
     verified_epoch_size_limits: VerifiedEpochSizeLimits,
     durable_block_store: Option<DurableBlockStore>,
     trusted_epoch_log: Option<TrustedEpochLog>,
