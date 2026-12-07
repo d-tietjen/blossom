@@ -5,6 +5,7 @@ use rayon::prelude::*;
 
 use super::*;
 use crate::state::build_verified_epoch;
+use crate::telemetry::EpochTraceStage;
 use crate::verified_view::{ViewQuorum, ViewVote, view_quorum_size};
 use verified_view_log::VerifiedViewLog;
 
@@ -295,6 +296,16 @@ impl NodeRuntime {
             }
             return Err(error);
         }
+        let signers = if self.inner.telemetry.epoch_trace_enabled() {
+            certified
+                .epoch
+                .signatures
+                .keys()
+                .filter_map(|index| parent.body.verifiers.get_key_from_index(*index).copied())
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         self.prepare_bounded_epoch_ingress(&mut state, 1)?;
         if self.inner.background_verified_storage.is_none() {
             log.lock()
@@ -304,6 +315,25 @@ impl NodeRuntime {
         state.epochchain.epochchain.push(certified.epoch);
         if let Some(epoch) = state.epochchain.epochchain.last() {
             self.trace_certificate_installed(epoch, source, view);
+            if !signers.is_empty() {
+                let target = EpochTarget {
+                    group_id: epoch.body.group_id,
+                    last_epoch: epoch.body.last_epoch,
+                    nonce: epoch.body.nonce,
+                };
+                for voter in signers {
+                    self.inner.telemetry.trace_epoch(
+                        &target,
+                        EpochTraceStage::QuorumVoteUsed,
+                        |event| {
+                            event.candidate = Some(epoch.hash);
+                            event.view = view;
+                            event.peer = Some(voter);
+                            event.message = Some("certificate_installed");
+                        },
+                    );
+                }
+            }
         }
         drop(state);
         self.finish_certified_epoch_install()
@@ -1018,5 +1048,30 @@ mod tests {
         assert_eq!(epochs[0].message, Some("local_dispatch"));
         assert_eq!(epochs[5].candidate, Some(committed.hash));
         assert_eq!(epochs[5].message, Some("verified_view_tick"));
+        let selected_block = observed
+            .iter()
+            .find(|event| event.stage == EpochTraceStage::CandidateBlockUsed)
+            .unwrap();
+        let (block_hash, block) = committed.body.blocks.first_key_value().unwrap();
+        assert_eq!(selected_block.message_digest, Some(*block_hash));
+        assert_eq!(selected_block.peer, Some(block.body.validator));
+        assert_eq!(selected_block.candidate, Some(committed.hash));
+        let used_votes = observed
+            .iter()
+            .filter(|event| event.stage == EpochTraceStage::QuorumVoteUsed)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            used_votes
+                .iter()
+                .map(|event| event.message.unwrap())
+                .collect::<Vec<_>>(),
+            ["prepare_quorum", "commit_quorum", "certificate_installed"]
+        );
+        assert!(
+            used_votes
+                .iter()
+                .all(|event| event.peer == Some(block.body.validator)
+                    && event.candidate == Some(committed.hash))
+        );
     }
 }

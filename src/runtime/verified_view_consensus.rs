@@ -512,6 +512,7 @@ impl VerifiedViewConsensus {
                     "verified_view_tick",
                 );
                 self.log.seal_commit(&prepare, signer)?;
+                trace_quorum_members(runtime, &prepare, "prepare_quorum");
                 runtime.check_view_candidate_anchor(&proposal.candidate)?;
                 self.deadline = phase_deadline(self.timeout, view);
             }
@@ -681,6 +682,7 @@ impl VerifiedViewConsensus {
         if required.is_some_and(|hash| hash != candidate.hash()) {
             return Err(BlossomError::InvalidBlockHash);
         }
+        self.trace_candidate_members(runtime, &candidate, view, "proposal_build");
         let vote = ViewVote {
             epoch: self.target.clone(),
             view,
@@ -813,8 +815,9 @@ impl VerifiedViewConsensus {
             proof.signatures.len(),
             source,
         );
-        self.decided =
-            Some(runtime.seal_verified_view_decision(&mut self.log, proof, candidate)?);
+        let decision = runtime.seal_verified_view_decision(&mut self.log, proof, candidate)?;
+        trace_quorum_members(runtime, decision.proof(), "commit_quorum");
+        self.decided = Some(decision);
         Ok(())
     }
 
@@ -881,6 +884,7 @@ impl VerifiedViewConsensus {
     ) -> Result<ValidatedViewCandidate> {
         let candidate = self.validate_candidate(runtime, blocks, vote.view, source)?;
         candidate.check_vote(vote)?;
+        self.trace_candidate_members(runtime, &candidate, vote.view, source);
         Ok(candidate)
     }
 
@@ -911,6 +915,27 @@ impl VerifiedViewConsensus {
             },
         );
         result
+    }
+
+    fn trace_candidate_members(
+        &self,
+        runtime: &NodeRuntime,
+        candidate: &ValidatedViewCandidate,
+        view: u64,
+        source: &'static str,
+    ) {
+        let telemetry = &runtime.inner.telemetry;
+        if telemetry.epoch_trace_enabled() {
+            for (hash, block) in candidate.blocks() {
+                telemetry.trace_epoch(&self.target, EpochTraceStage::CandidateBlockUsed, |event| {
+                    event.view = Some(view);
+                    event.candidate = Some(candidate.hash());
+                    event.peer = Some(block.body.validator);
+                    event.message_digest = Some(*hash);
+                    event.message = Some(source);
+                });
+            }
+        }
     }
 
     fn trace_portable_quorum(&self, runtime: &NodeRuntime, previous: usize, source: &'static str) {
@@ -945,6 +970,24 @@ impl VerifiedViewConsensus {
                 event.required = Some(view_quorum_size(self.committee.len()));
                 event.message = Some(source);
             });
+    }
+}
+
+fn trace_quorum_members(runtime: &NodeRuntime, proof: &ViewQuorum, phase: &'static str) {
+    let telemetry = &runtime.inner.telemetry;
+    if telemetry.epoch_trace_enabled() {
+        for voter in proof.signatures.keys() {
+            telemetry.trace_epoch(
+                &proof.vote.epoch,
+                EpochTraceStage::QuorumVoteUsed,
+                |event| {
+                    event.view = Some(proof.vote.view);
+                    event.candidate = Some(proof.vote.candidate);
+                    event.peer = Some(*voter);
+                    event.message = Some(phase);
+                },
+            );
+        }
     }
 }
 
