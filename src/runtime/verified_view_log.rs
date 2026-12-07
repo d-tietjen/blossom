@@ -1077,13 +1077,8 @@ mod tests {
             last_epoch: HashType::hash(b"newly certified"),
             ..fixture.epoch.clone()
         };
-        log.advance_epoch(
-            &exact,
-            &fixture.committee,
-            signer,
-            crate::wire::DEFAULT_MAX_FRAME_SIZE,
-        )
-        .unwrap();
+        log.advance_epoch(&exact, &fixture.committee, signer)
+            .unwrap();
         let mut mixed = log.state.clone();
         mixed.prepared = Some(fixture.qc(ViewVotePhase::Prepare, &fixture.vote(0, b"wrong epoch")));
         drop(log);
