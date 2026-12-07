@@ -18,6 +18,7 @@ use crate::error::{BlossomError, Result};
 use crate::group::ConsensusGroupId;
 use crate::nonce::Nonce;
 use crate::tcp::{DEFAULT_TCP_REQUEST_TIMEOUT, TcpConnection};
+use crate::telemetry::{EpochTraceStage, PeerIoSpan, PeerIoTrace};
 use crate::wire::{
     ApplicationRequest, ApplicationResponse, EncodedFrame, NodePing, NodePong, WireRequest,
     WireResponse,
@@ -173,18 +174,19 @@ impl TcpServiceClient {
         service: &Service,
         frame: &EncodedFrame,
     ) -> Result<WireResponse> {
-        self.request_frame_observed(service, frame, |_| {}).await
+        self.request_frame_observed(service, frame, PeerIoTrace::default())
+            .await
     }
 
     pub(crate) async fn request_frame_observed(
         &self,
         service: &Service,
         frame: &EncodedFrame,
-        before_write: impl FnMut(usize),
+        trace: PeerIoTrace<'_>,
     ) -> Result<WireResponse> {
         tokio::time::timeout(
             self.request_timeout,
-            self.request_frame_inner(service, frame, before_write),
+            self.request_frame_inner(service, frame, trace),
         )
         .await
         .map_err(|_| {
@@ -198,45 +200,61 @@ impl TcpServiceClient {
         &self,
         service: &Service,
         frame: &EncodedFrame,
-        mut before_write: impl FnMut(usize),
+        trace: PeerIoTrace<'_>,
     ) -> Result<WireResponse> {
         let pool_key = self.pool_key(service);
-        let connection = self.connection(service, &pool_key).await?;
-        let response = {
-            let mut connection = connection.connection.lock().await;
-            before_write(1);
-            connection.request_frame(frame).await
-        };
+        let connection = self.connection(service, &pool_key, trace, 1).await?;
+        let response = Self::exchange(&connection, frame, trace, 1).await;
         match response {
             Ok(response) => Ok(response),
             Err(first_error) => {
                 self.remove_connection(&pool_key, &connection).await;
                 drop(connection);
-                let replacement = self.connection(service, &pool_key).await?;
-                let mut replacement = replacement.connection.lock().await;
-                before_write(2);
-                replacement.request_frame(frame).await.map_err(|second_error| {
-                    BlossomError::ExternalService(format!("persistent request failed ({first_error}); reconnect failed ({second_error})"))
-                })
+                let replacement = self.connection(service, &pool_key, trace, 2).await?;
+                Self::exchange(&replacement, frame, trace, 2)
+                    .await
+                    .map_err(|second_error| {
+                        BlossomError::ExternalService(format!("persistent request failed ({first_error}); reconnect failed ({second_error})"))
+                    })
             }
         }
+    }
+
+    async fn exchange(
+        connection: &PooledTcpConnection,
+        frame: &EncodedFrame,
+        trace: PeerIoTrace<'_>,
+        attempt: usize,
+    ) -> Result<WireResponse> {
+        let waiting = trace.start(EpochTraceStage::PeerSocketWait, attempt);
+        let mut connection = connection.connection.lock().await;
+        PeerIoSpan::finish(waiting, true);
+        trace.record(EpochTraceStage::PeerSend, attempt);
+        connection.request_frame_traced(frame, trace, attempt).await
     }
 
     async fn connection(
         &self,
         service: &Service,
         pool_key: &str,
+        trace: PeerIoTrace<'_>,
+        exchange_attempt: usize,
     ) -> Result<Arc<PooledTcpConnection>> {
         let mut last_error = None;
         for attempt in 0..CONNECT_ATTEMPTS {
+            let waiting = trace.start(EpochTraceStage::PeerPoolWait, exchange_attempt);
             let permit = loop {
                 let mut connections = self.pool.connections.lock().await;
                 if let Some(connection) = connections.get(pool_key).cloned() {
+                    drop(connections);
+                    PeerIoSpan::finish(waiting, true);
                     return Ok(connection);
                 }
                 match self.pool.slots.clone().try_acquire_owned() {
                     Ok(permit) => break permit,
                     Err(TryAcquireError::Closed) => {
+                        drop(connections);
+                        PeerIoSpan::finish(waiting, false);
                         return Err(BlossomError::Io(
                             "TCP service connection pool is closed".to_string(),
                         ));
@@ -254,7 +272,11 @@ impl TcpServiceClient {
                 drop(connections);
                 tokio::time::sleep(Duration::from_millis(1)).await;
             };
-            match self.connect_service(service).await {
+            PeerIoSpan::finish(waiting, true);
+            let connecting = trace.start(EpochTraceStage::PeerConnect, exchange_attempt);
+            let connection = self.connect_service(service).await;
+            PeerIoSpan::finish(connecting, connection.is_ok());
+            match connection {
                 Ok(connection) => {
                     let connection = Arc::new(PooledTcpConnection {
                         connection: Mutex::new(connection),

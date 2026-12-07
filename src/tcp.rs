@@ -21,6 +21,7 @@ use crate::messages::Msg;
 use crate::overlay::{BroadcastReceipt, BroadcastReport, broadcast_wire_request_pooled_traced};
 use crate::runtime::{EpochTarget, MultiGroupRuntime, NodeRuntime};
 use crate::service_client::TcpServiceClient;
+use crate::telemetry::{EpochTraceStage, PeerIoSpan, PeerIoTrace};
 use crate::verified_view::envelope::ViewEnvelope;
 use crate::wire::{
     AddressBookUpdate, ApplicationRequest, ApplicationResponse, EncodedFrame, FRAME_PREFIX_BYTES,
@@ -1721,10 +1722,27 @@ impl TcpConnection {
     }
 
     pub async fn request_frame(&mut self, frame: &EncodedFrame) -> Result<WireResponse> {
+        self.request_frame_traced(frame, PeerIoTrace::default(), 1)
+            .await
+    }
+
+    pub(crate) async fn request_frame_traced(
+        &mut self,
+        frame: &EncodedFrame,
+        trace: PeerIoTrace<'_>,
+        attempt: usize,
+    ) -> Result<WireResponse> {
         let mut stream = self.take_stream()?;
         let result = async {
-            write_encoded_frame(&mut stream, frame).await?;
-            read_wire_response(&mut stream).await
+            let writing = trace.start(EpochTraceStage::PeerWrite, attempt);
+            let written = write_encoded_frame(&mut stream, frame).await;
+            PeerIoSpan::finish(writing, written.is_ok());
+            written?;
+
+            let reading = trace.start(EpochTraceStage::PeerRead, attempt);
+            let response = read_wire_response(&mut stream).await;
+            PeerIoSpan::finish(reading, response.is_ok());
+            response
         }
         .await;
         if result.is_ok() {

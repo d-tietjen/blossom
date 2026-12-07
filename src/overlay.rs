@@ -14,7 +14,7 @@ use crate::node::NodeIdentity;
 use crate::runtime::{EpochTarget, RuntimeConfig, RuntimeMode};
 use crate::service_client::TcpServiceClient;
 use crate::tcp::send_wire_frame;
-use crate::telemetry::{EpochTraceEvent, EpochTraceStage, TelemetryHandle};
+use crate::telemetry::{EpochTraceEvent, EpochTraceStage, PeerIoTrace, TelemetryHandle};
 use crate::verified_view::envelope::ViewEnvelope;
 use crate::wire::{EncodedFrame, WireRequest, WireResponse};
 
@@ -319,21 +319,25 @@ pub(crate) async fn broadcast_wire_request_pooled_traced(
         async move {
             let request_started = trace.and_then(|(sink, _)| sink.epoch_trace_start());
             let response = if let Some((sink, trace)) = trace {
+                let record = |stage, attempt, started_at, outcome| {
+                    let sending = stage == EpochTraceStage::PeerSend;
+                    let stage = if sending && trace.writer_blocks.is_some() {
+                        EpochTraceStage::WriterDispatch
+                    } else {
+                        stage
+                    };
+                    sink.trace_epoch(&trace.target, stage, |event| {
+                        trace.fields(event);
+                        event.started_at = started_at;
+                        event.peer = Some(service.public_key);
+                        event.bytes = Some(frame.framed_len());
+                        event.received = if sending { trace.writer_blocks } else { None };
+                        event.attempt = Some(attempt);
+                        event.outcome = outcome;
+                    });
+                };
                 client
-                    .request_frame_observed(&service, &frame, |attempt| {
-                        let stage = if trace.writer_blocks.is_some() {
-                            EpochTraceStage::WriterDispatch
-                        } else {
-                            EpochTraceStage::PeerSend
-                        };
-                        sink.trace_epoch(&trace.target, stage, |event| {
-                            trace.fields(event);
-                            event.peer = Some(service.public_key);
-                            event.bytes = Some(frame.framed_len());
-                            event.received = trace.writer_blocks;
-                            event.attempt = Some(attempt);
-                        });
-                    })
+                    .request_frame_observed(&service, &frame, PeerIoTrace(Some(&record)))
                     .await
             } else {
                 client.request_frame(&service, &frame).await
@@ -457,10 +461,168 @@ impl FanoutTrace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blossom::{EpochStarted, EpochStartedBody, Header};
     use crate::crypto::Keypair;
+    use crate::nonce::Nonce;
+    use crate::telemetry::EpochTraceSink;
+    use crate::wire::{read_wire_request_frame_optional, write_wire_response};
+    use std::sync::Mutex;
+    use tokio::net::TcpListener;
 
     fn identity(index: u8, port: u16) -> NodeIdentity {
         NodeIdentity::new(PubKey([index; 32]), None, "tcp", "127.0.0.1", port, false)
+    }
+
+    #[derive(Default)]
+    struct TraceEvents(Mutex<Vec<EpochTraceEvent>>);
+
+    impl EpochTraceSink for TraceEvents {
+        fn record(&self, event: EpochTraceEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    fn epoch_started(nonce: u64) -> WireRequest {
+        WireRequest::Message(Msg::EpochStarted(EpochStarted {
+            header: Header {
+                nonce: Nonce::new(nonce),
+                round: 1,
+                ..Header::default()
+            },
+            body: EpochStartedBody {},
+        }))
+    }
+
+    #[tokio::test]
+    async fn traced_fanout_records_transport_phases_and_reuses_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = Service::new(
+            ServiceKind::Consensus,
+            Keypair::generate().public,
+            "tcp",
+            "127.0.0.1",
+            listener.local_addr().unwrap().port(),
+        );
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            for _ in 0..3 {
+                assert!(
+                    read_wire_request_frame_optional(&mut stream)
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
+                write_wire_response(&mut stream, &WireResponse::Ok)
+                    .await
+                    .unwrap();
+            }
+        });
+        let recorder = Arc::new(TraceEvents::default());
+        let telemetry = TelemetryHandle::default().with_epoch_trace_sink(recorder.clone());
+        let group = ConsensusGroupId::default();
+        let client = TcpServiceClient::new();
+        for (nonce, traced) in [(2, true), (3, false), (4, true)] {
+            let report = broadcast_wire_request_pooled_traced(
+                epoch_started(nonce),
+                vec![peer.clone()],
+                &client,
+                traced.then_some((&telemetry, group)),
+            )
+            .await
+            .unwrap();
+            assert_eq!(report.accepted(), 1);
+        }
+        server.await.unwrap();
+
+        let events = recorder.0.lock().unwrap();
+        assert!(
+            events
+                .iter()
+                .all(|event| event.target.nonce != Nonce::new(3))
+        );
+        for (nonce, connects) in [(2, 1), (4, 0)] {
+            let stages: Vec<_> = events
+                .iter()
+                .filter(|event| {
+                    event.target.nonce == Nonce::new(nonce) && event.peer == Some(peer.public_key)
+                })
+                .collect();
+            assert_eq!(
+                stages
+                    .iter()
+                    .filter(|event| event.stage == EpochTraceStage::PeerConnect)
+                    .count(),
+                connects
+            );
+            for stage in [
+                EpochTraceStage::PeerPoolWait,
+                EpochTraceStage::PeerSocketWait,
+                EpochTraceStage::PeerWrite,
+                EpochTraceStage::PeerRead,
+            ] {
+                let phase = stages.iter().find(|event| event.stage == stage).unwrap();
+                assert_eq!(phase.message, Some("epoch_started"));
+                assert_eq!(phase.topology_round, Some(1));
+                assert_eq!(phase.attempt, Some(1));
+                assert_eq!(phase.outcome, Some("ok"));
+                assert!(phase.at >= phase.started_at.unwrap());
+            }
+            assert_eq!(
+                stages
+                    .iter()
+                    .filter(|event| event.stage == EpochTraceStage::PeerRequest)
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn traced_fanout_records_interrupted_response_phase() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = Service::new(
+            ServiceKind::Consensus,
+            Keypair::generate().public,
+            "tcp",
+            "127.0.0.1",
+            listener.local_addr().unwrap().port(),
+        );
+        let (read, received) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert!(
+                read_wire_request_frame_optional(&mut stream)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            read.send(()).unwrap();
+            // Cancelling the exchange must close its in-flight connection.
+            assert!(
+                read_wire_request_frame_optional(&mut stream)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        });
+        let recorder = Arc::new(TraceEvents::default());
+        let telemetry = TelemetryHandle::default().with_epoch_trace_sink(recorder.clone());
+        let client = TcpServiceClient::new();
+        tokio::select! {
+            result = broadcast_wire_request_pooled_traced(
+                epoch_started(2), vec![peer.clone()], &client,
+                Some((&telemetry, ConsensusGroupId::default())),
+            ) => panic!("server did not answer: {result:?}"),
+            result = received => result.unwrap(),
+        }
+        server.await.unwrap();
+        let events = recorder.0.lock().unwrap();
+        assert!(events.iter().any(|event| {
+            event.stage == EpochTraceStage::PeerRead
+                && event.peer == Some(peer.public_key)
+                && event.outcome == Some("interrupted")
+                && event.started_at.is_some()
+        }));
     }
 
     #[test]

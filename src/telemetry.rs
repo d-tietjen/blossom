@@ -263,6 +263,11 @@ pub enum EpochTraceStage {
     QuorumVoteUsed,
     PeerSend,
     PeerRequest,
+    PeerPoolWait,
+    PeerConnect,
+    PeerSocketWait,
+    PeerWrite,
+    PeerRead,
     FanoutComplete,
     CertificateInstalled,
 }
@@ -285,9 +290,67 @@ impl EpochTraceStage {
             Self::QuorumVoteUsed => "quorum_vote_used",
             Self::PeerSend => "peer_send",
             Self::PeerRequest => "peer_request",
+            Self::PeerPoolWait => "peer_pool_wait",
+            Self::PeerConnect => "peer_connect",
+            Self::PeerSocketWait => "peer_socket_wait",
+            Self::PeerWrite => "peer_write",
+            Self::PeerRead => "peer_read",
             Self::FanoutComplete => "fanout_complete",
             Self::CertificateInstalled => "certificate_installed",
         }
+    }
+}
+
+type RecordPeerPhase<'a> =
+    &'a (dyn Fn(EpochTraceStage, usize, Option<Instant>, Option<&'static str>) + Sync);
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PeerIoTrace<'a>(pub(crate) Option<RecordPeerPhase<'a>>);
+
+impl<'a> PeerIoTrace<'a> {
+    pub(crate) fn record(self, stage: EpochTraceStage, attempt: usize) {
+        if let Some(record) = self.0 {
+            record(stage, attempt, None, None);
+        }
+    }
+
+    pub(crate) fn start(self, stage: EpochTraceStage, attempt: usize) -> Option<PeerIoSpan<'a>> {
+        self.0.map(|record| PeerIoSpan {
+            record,
+            stage,
+            attempt,
+            started_at: Instant::now(),
+            outcome: "interrupted",
+        })
+    }
+}
+
+/// A dropped in-flight span still identifies where a deadline or cancellation
+/// stopped the exchange. Untraced requests do not read the clock.
+pub(crate) struct PeerIoSpan<'a> {
+    record: RecordPeerPhase<'a>,
+    stage: EpochTraceStage,
+    attempt: usize,
+    started_at: Instant,
+    outcome: &'static str,
+}
+
+impl PeerIoSpan<'_> {
+    pub(crate) fn finish(span: Option<Self>, ok: bool) {
+        if let Some(mut span) = span {
+            span.outcome = if ok { "ok" } else { "transport_error" };
+        }
+    }
+}
+
+impl Drop for PeerIoSpan<'_> {
+    fn drop(&mut self) {
+        (self.record)(
+            self.stage,
+            self.attempt,
+            Some(self.started_at),
+            Some(self.outcome),
+        );
     }
 }
 
