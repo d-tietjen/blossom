@@ -521,7 +521,9 @@ impl TcpNode {
             return Ok(tick);
         }
         if self.runtime.uses_verified_views() {
-            let targets = self.runtime.round_consensus_services(round)?;
+            // Dispatch remains scoped to the topology. The view protocol
+            // needs every eligible signer in the epoch certificate roster.
+            let targets = self.runtime.verified_view_services(drive_target)?;
             let requests = self.runtime.tick_verified_views_for_target(drive_target)?;
             self.broadcast_verified_views(targets, requests).await?;
             return Ok(tick);

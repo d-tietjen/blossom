@@ -282,6 +282,7 @@ impl NodeRuntime {
                         .write()
                         .expect("prefill retry lock poisoned") = Some(PrefillDispatchRetry {
                         dispatch: dispatch.clone(),
+                        started_at: std::time::Instant::now(),
                         pending_recipients: pending_recipients.clone(),
                         last_failures: BTreeMap::new(),
                     });
@@ -393,20 +394,31 @@ impl NodeRuntime {
         Ok(state.seed_prefill_dispatches_into_quorum(&target.last_epoch, target.nonce, round))
     }
 
-    /// Advances a prefill-enabled epoch to round one only after every routed
-    /// prefill sender expected by this node has delivered its block set.
-    ///
-    /// Without this barrier a node can dispatch an incomplete aggregate into
-    /// the final topology round, allowing different quorums to certify
-    /// different epoch contents.
+    /// Advances a prefill-enabled epoch to round one. Legacy verification
+    /// needs the full routed set. Verified views can reconcile partial sets
+    /// after this validator has sent its own prefill and waited for replies.
     pub fn try_activate_prefill_round(&self) -> Result<bool> {
         self.ensure_consensus_mode("activate prefill round")?;
-        if self.quorum_round_count()? <= 1 {
+        if self.current_consensus_round()? > 0 || self.quorum_round_count()? <= 1 {
             return Ok(true);
         }
 
         let status = self.prefill_stage_status()?;
-        if !status.ready() {
+        if !status.ready()
+            && !(self.uses_verified_views()
+                && status.recorded_senders.contains(&status.self_key)
+                && self
+                    .inner
+                    .prefill_dispatch_retry
+                    .read()
+                    .expect("prefill retry lock poisoned")
+                    .as_ref()
+                    .is_some_and(|retry| {
+                        retry.dispatch.header.nonce == status.target.nonce
+                            && retry.dispatch.header.last_epoch == status.target.last_epoch
+                            && retry.started_at.elapsed() >= std::time::Duration::from_millis(250)
+                    }))
+        {
             return Ok(false);
         }
 

@@ -1,4 +1,4 @@
-//! Single-round verified consensus with authenticated view changes.
+//! Roster-wide verified consensus with authenticated view changes.
 
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,28 @@ type PortableQuorum = (EpochTarget, HashType);
 impl NodeRuntime {
     pub(crate) fn uses_verified_views(&self) -> bool {
         self.inner.verified_views.is_some()
+    }
+
+    pub(crate) fn verified_view_services(&self, target: &EpochTarget) -> Result<Vec<Service>> {
+        let (current, committee) = self.verified_view_context()?;
+        if &current != target {
+            return Err(BlossomError::InvalidEpochNonce);
+        }
+        let self_key = self.self_node().public_key();
+        let address_book = self
+            .inner
+            .address_book
+            .read()
+            .expect("address book lock poisoned");
+        Ok(committee
+            .into_iter()
+            .filter(|key| *key != self_key)
+            .filter_map(|key| {
+                address_book
+                    .service_for(ServiceKind::Consensus, &key)
+                    .cloned()
+            })
+            .collect())
     }
 
     pub(crate) fn has_verified_view_work_for_target(&self, target: &EpochTarget) -> Result<bool> {
@@ -42,6 +64,21 @@ impl NodeRuntime {
         &self,
         target: &EpochTarget,
     ) -> Result<Vec<WireRequest>> {
+        let round = self.current_consensus_round()?;
+        let span = self.start_telemetry_span(self.target_telemetry_meta(
+            "verification",
+            "verified_view_tick",
+            target,
+            Some(round),
+            None,
+            Some("VerifiedViews"),
+        ));
+        let result = self.verified_view_requests(target);
+        self.finish_telemetry_span(span, &result);
+        result
+    }
+
+    fn verified_view_requests(&self, target: &EpochTarget) -> Result<Vec<WireRequest>> {
         let state = self
             .inner
             .verified_views

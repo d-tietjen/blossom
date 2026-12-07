@@ -107,7 +107,16 @@ impl NodeRuntime {
         let mut state = self.inner.state.write().expect("state lock poisoned");
         let parent = self.verified_view_parent(&state, Some(target))?;
         let committee: BTreeSet<_> = parent.body.verifiers.keys().copied().collect();
-        let quorum = state.get_mut_quorum(&target.last_epoch, target.nonce, 0);
+        let round = u8::from(
+            committee.len()
+                > parent
+                    .body
+                    .effective_consensus_parameters()
+                    .quorum_size
+                    .get(),
+        );
+        state.seed_prefill_dispatches_into_quorum(&target.last_epoch, target.nonce, round);
+        let quorum = state.get_mut_quorum(&target.last_epoch, target.nonce, round);
         quorum.verify();
         let mut blocks = quorum.canonical_verified_blocks();
         blocks.retain(|_, block| {
@@ -312,9 +321,15 @@ impl NodeRuntime {
             .effective_consensus_parameters()
             .quorum_size
             .get();
-        if self.inner.trust_mode != TrustMode::Verified || count == 0 || count > capacity {
+        let two_quorums =
+            self.inner.confirmed_only_signer.is_some() && count == capacity.saturating_mul(2);
+        if self.inner.trust_mode != TrustMode::Verified
+            || count == 0
+            || (count > capacity && !two_quorums)
+        {
             return Err(BlossomError::InvalidConfiguration(
-                "verified views require a verified single-round validator committee".into(),
+                "verified views require a single quorum or two complete confirmed-only quorums"
+                    .into(),
             ));
         }
         if target.is_some_and(|target| *target != view_target(parent)) {

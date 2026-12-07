@@ -472,7 +472,7 @@ fn confirmed_overlay_reservation_fences_every_round_after_restart() {
 
     let runtime = NodeRuntime::try_new(configure(true)).unwrap();
     assert_eq!(runtime.quorum_round_count().unwrap(), 2);
-    assert!(!runtime.uses_verified_views());
+    assert!(runtime.uses_verified_views());
     let target = runtime.next_epoch_target().unwrap();
     assert!(runtime.can_sign_epoch_target(&target).unwrap());
     runtime.dispatch_local_block(0).unwrap();
@@ -1211,12 +1211,14 @@ impl NodeRuntime {
             ));
         }
         let single_round = committee.len() <= committed_parameters.quorum_size.get();
+        let two_quorums = activation.is_some()
+            && committee.len() == committed_parameters.quorum_size.get().saturating_mul(2);
         let view_configuration = config
             .verified_view_log
             .take()
             .map(|(path, timeout)| (Some(path), timeout))
             .or_else(|| {
-                if single_round {
+                if single_round || two_quorums {
                     config
                         .confirmed_only_signing
                         .take()
@@ -1230,13 +1232,13 @@ impl NodeRuntime {
                 || config.mode != RuntimeMode::Consensus
                 || verified_epoch_log.is_none()
                 || (activation.is_none() && verified_vote_log.is_none())
-                || !single_round
+                || !(single_round || two_quorums)
                 || !committee.contains_key(&state.self_node.public_key())
                 || timeout.is_zero()
                 || timeout > std::time::Duration::from_secs(60)
             {
                 return Err(BlossomError::InvalidConfiguration(
-                    "verified views require a single-round validator, a signing policy, durable epochs, and a timeout up to 60 seconds".into(),
+                    "verified views require a supported validator roster, a signing policy, durable epochs, and a timeout up to 60 seconds".into(),
                 ));
             }
             if signer.is_none() {
