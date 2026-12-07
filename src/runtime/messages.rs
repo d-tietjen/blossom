@@ -1271,6 +1271,7 @@ impl NodeRuntime {
                     actual: block.body.nonce,
                 });
             }
+            self.check_scheduled_view_writer_limits(block)?;
             if self.inner.trust_mode.is_trusted() {
                 block.verify_unsigned_integrity_with_hash(*hash)?;
             } else {
@@ -1298,6 +1299,7 @@ impl NodeRuntime {
         blocks: &BTreeMap<HashType, Block>,
     ) -> Result<()> {
         for (hash, block) in blocks {
+            self.check_scheduled_view_writer_limits(block)?;
             if self.inner.trust_mode.is_trusted() {
                 block.verify_unsigned_integrity_with_hash(*hash)?;
             } else {

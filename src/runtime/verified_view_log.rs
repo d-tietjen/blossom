@@ -16,9 +16,6 @@ use crate::verified_view::envelope::{ViewEnvelope, ViewProposal};
 use crate::verified_view::{ViewChangeReport, ViewQuorum, ViewVote, ViewVotePhase};
 
 const VERSION: u16 = 2;
-const MAX_CANDIDATE_BYTES: usize = crate::wire::MAX_FRAME_SIZE;
-// Active proposal, highest prepared proposal, decided candidate, and signing metadata.
-const MAX_FILE_BYTES: usize = MAX_CANDIDATE_BYTES.checked_mul(4).unwrap();
 const FILE_DOMAIN: &[u8] = b"blossom/verified-view/signing-state/v2";
 
 #[derive(BorshDeserialize, BorshSerialize, Clone, Debug, PartialEq, Eq)]
@@ -65,7 +62,7 @@ impl ViewFile {
         }
     }
 
-    fn verify(&self, voter: &PubKey) -> Result<()> {
+    fn verify(&self, voter: &PubKey, max_candidate_bytes: usize) -> Result<()> {
         if self.version != VERSION || !self.committee.contains(voter) {
             return Err(log_error("record belongs to a different version or voter"));
         }
@@ -136,11 +133,11 @@ impl ViewFile {
                 ));
             }
             if let Some(proposal) = proposal {
-                verify_proposal(proposal, &self.epoch, &self.committee)?;
+                verify_proposal(proposal, &self.epoch, &self.committee, max_candidate_bytes)?;
             }
         }
         if let Some(decision) = &self.decision {
-            check_candidate_size(decision)?;
+            check_candidate_size(decision, max_candidate_bytes)?;
             decision
                 .proof
                 .verify(ViewVotePhase::Commit, &self.epoch, &self.committee)?;
@@ -154,6 +151,7 @@ pub(super) struct VerifiedViewLog {
     voter: PubKey,
     state: ViewFile,
     failed: bool,
+    max_candidate_bytes: usize,
 }
 
 struct DurableViewFile {
@@ -207,6 +205,7 @@ impl VerifiedViewLog {
         epoch: &EpochTarget,
         committee: &BTreeSet<PubKey>,
         signer: &SecretSigner,
+        max_candidate_bytes: usize,
     ) -> Result<Self> {
         let voter = signer.public_key();
         if !committee.contains(&voter) {
@@ -217,6 +216,7 @@ impl VerifiedViewLog {
             voter,
             state: ViewFile::new(epoch, committee),
             failed: false,
+            max_candidate_bytes,
         })
     }
 
@@ -226,6 +226,7 @@ impl VerifiedViewLog {
         epoch: &EpochTarget,
         committee: &BTreeSet<PubKey>,
         signer: &SecretSigner,
+        max_candidate_bytes: usize,
     ) -> Result<Self> {
         let voter = signer.public_key();
         if !committee.contains(&voter) {
@@ -233,8 +234,8 @@ impl VerifiedViewLog {
         }
         let (durable, created_marker) = DurableViewFile::lock(path, true)?
             .ok_or_else(|| log_error("could not initialize signing journal"))?;
-        let state = if let Some(state) = read_state(&durable.path, &voter)? {
-            state.verify(&voter)?;
+        let state = if let Some(state) = read_state(&durable.path, &voter, max_candidate_bytes)? {
+            state.verify(&voter, max_candidate_bytes)?;
             state
         } else {
             if !created_marker {
@@ -243,7 +244,7 @@ impl VerifiedViewLog {
                 ));
             }
             let state = ViewFile::new(epoch, committee);
-            write_state(&durable.path, &state, signer)?;
+            write_state(&durable.path, &state, signer, max_candidate_bytes)?;
             state
         };
         let mut log = Self {
@@ -251,6 +252,7 @@ impl VerifiedViewLog {
             voter,
             state,
             failed: false,
+            max_candidate_bytes,
         };
         log.advance_epoch(epoch, committee, signer)?;
         Ok(log)
@@ -261,21 +263,23 @@ impl VerifiedViewLog {
         target: &EpochTarget,
         committee: &BTreeSet<PubKey>,
         voter: PubKey,
+        max_candidate_bytes: usize,
     ) -> Result<Option<Self>> {
         let Some((durable, _)) = DurableViewFile::lock(path, false)? else {
             return Ok(None);
         };
-        let state = read_state(&durable.path, &voter)?
+        let state = read_state(&durable.path, &voter, max_candidate_bytes)?
             .ok_or_else(|| log_error("signing journal is missing while its lock marker exists"))?;
         if state.epoch != *target || state.committee != *committee {
             return Ok(None);
         }
-        state.verify(&voter)?;
+        state.verify(&voter, max_candidate_bytes)?;
         Ok(Some(Self {
             durable: Some(durable),
             voter,
             state,
             failed: false,
+            max_candidate_bytes,
         }))
     }
 
@@ -414,7 +418,12 @@ impl VerifiedViewLog {
         {
             return Err(log_error("prepare conflicts with the sealed decision"));
         }
-        verify_proposal(proposal, &self.state.epoch, &self.state.committee)?;
+        verify_proposal(
+            proposal,
+            &self.state.epoch,
+            &self.state.committee,
+            self.max_candidate_bytes,
+        )?;
         let message = SealedViewVote {
             vote: vote.clone(),
             signature: vote.sign(ViewVotePhase::Prepare, signer),
@@ -518,7 +527,7 @@ impl VerifiedViewLog {
                 ));
             }
         } else {
-            check_candidate_size(&(decided, blocks))?;
+            check_candidate_size(&(decided, blocks), self.max_candidate_bytes)?;
             let mut next = self.state.clone();
             next.decision = Some(SealedViewDecision {
                 proof: decided.clone(),
@@ -556,7 +565,7 @@ impl VerifiedViewLog {
 
     fn replace(&mut self, next: ViewFile, signer: &SecretSigner) -> Result<()> {
         if let Some(durable) = &self.durable
-            && let Err(error) = write_state(&durable.path, &next, signer)
+            && let Err(error) = write_state(&durable.path, &next, signer, self.max_candidate_bytes)
         {
             self.failed = true;
             return Err(error);
@@ -583,7 +592,7 @@ fn create_parents(directory: &Path) -> Result<()> {
     Ok(())
 }
 
-fn read_state(path: &Path, voter: &PubKey) -> Result<Option<ViewFile>> {
+fn read_state(path: &Path, voter: &PubKey, max_candidate_bytes: usize) -> Result<Option<ViewFile>> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() => {}
         Ok(_) => return Err(log_error("signing record is not a regular file")),
@@ -592,11 +601,13 @@ fn read_state(path: &Path, voter: &PubKey) -> Result<Option<ViewFile>> {
     }
     let mut bytes = Vec::new();
     let file = File::open(path).map_err(log_error)?;
+    // Active proposal, highest prepared proposal, decided candidate, and signing metadata.
+    let limit = max_candidate_bytes * 4;
     (&file)
-        .take(MAX_FILE_BYTES as u64 + 1)
+        .take(limit as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(log_error)?;
-    if bytes.len() > MAX_FILE_BYTES {
+    if bytes.len() > limit {
         return Err(log_error("signing record exceeds size limit"));
     }
     let mut payload = bytes.as_slice();
@@ -618,12 +629,17 @@ fn read_state(path: &Path, voter: &PubKey) -> Result<Option<ViewFile>> {
     Ok(Some(state))
 }
 
-fn write_state(path: &Path, state: &ViewFile, signer: &SecretSigner) -> Result<()> {
+fn write_state(
+    path: &Path,
+    state: &ViewFile,
+    signer: &SecretSigner,
+    max_candidate_bytes: usize,
+) -> Result<()> {
     let mut payload = Vec::new();
     state
         .serialize(&mut BoundedWriter {
             writer: &mut payload,
-            remaining: MAX_FILE_BYTES - crate::crypto::SIGNATURE_LENGTH,
+            remaining: (max_candidate_bytes * 4).saturating_sub(crate::crypto::SIGNATURE_LENGTH),
         })
         .map_err(log_error)?;
     let seal = signer.sign(HashType::hash_slices([FILE_DOMAIN, payload.as_slice()]).as_ref());
@@ -637,16 +653,17 @@ fn verify_proposal(
     proposal: &ViewProposal,
     epoch: &EpochTarget,
     committee: &BTreeSet<PubKey>,
+    max_candidate_bytes: usize,
 ) -> Result<()> {
-    check_candidate_size(proposal)?;
+    check_candidate_size(proposal, max_candidate_bytes)?;
     ViewEnvelope::Proposal(proposal.clone()).verify(epoch, committee)
 }
 
-fn check_candidate_size(candidate: &impl BorshSerialize) -> Result<()> {
+fn check_candidate_size(candidate: &impl BorshSerialize, max_candidate_bytes: usize) -> Result<()> {
     candidate
         .serialize(&mut BoundedWriter {
             writer: io::sink(),
-            remaining: MAX_CANDIDATE_BYTES,
+            remaining: max_candidate_bytes,
         })
         .map_err(log_error)
 }
@@ -716,6 +733,7 @@ mod tests {
                 &self.epoch,
                 &self.committee,
                 self.signer(),
+                crate::wire::DEFAULT_MAX_FRAME_SIZE,
             )
             .unwrap()
         }
@@ -779,8 +797,13 @@ mod tests {
     fn memory_view_replays_signed_phases_and_fences_conflicts() {
         let fixture = Fixture::new();
         let signer = fixture.signer();
-        let mut log =
-            VerifiedViewLog::in_memory(&fixture.epoch, &fixture.committee, signer).unwrap();
+        let mut log = VerifiedViewLog::in_memory(
+            &fixture.epoch,
+            &fixture.committee,
+            signer,
+            crate::wire::DEFAULT_MAX_FRAME_SIZE,
+        )
+        .unwrap();
         let vote = fixture.vote(0, b"candidate");
         let proposal = fixture.proposal(&vote, None);
         let prepare = log.seal_proposal_prepare(&proposal, signer).unwrap();
@@ -821,8 +844,14 @@ mod tests {
         let commit = log.seal_commit(&qc, signer).unwrap();
         let decided = fixture.qc(ViewVotePhase::Commit, &vote);
         assert!(
-            VerifiedViewLog::open(path.clone(), &fixture.epoch, &fixture.committee, signer)
-                .is_err()
+            VerifiedViewLog::open(
+                path.clone(),
+                &fixture.epoch,
+                &fixture.committee,
+                signer,
+                crate::wire::DEFAULT_MAX_FRAME_SIZE
+            )
+            .is_err()
         );
         drop(log);
 
@@ -964,6 +993,7 @@ mod tests {
                 &fixture.epoch,
                 &fixture.committee,
                 signer.public_key(),
+                crate::wire::DEFAULT_MAX_FRAME_SIZE,
             )
         };
         assert!(restore().unwrap().is_none());
@@ -980,8 +1010,15 @@ mod tests {
         fs::remove_file(&path).unwrap();
         assert!(marker.exists());
 
-        let open =
-            || VerifiedViewLog::open(path.clone(), &fixture.epoch, &fixture.committee, signer);
+        let open = || {
+            VerifiedViewLog::open(
+                path.clone(),
+                &fixture.epoch,
+                &fixture.committee,
+                signer,
+                crate::wire::DEFAULT_MAX_FRAME_SIZE,
+            )
+        };
         for result in [restore().map(|_| ()), open().map(|_| ())] {
             assert!(matches!(
                 result,
@@ -1040,12 +1077,25 @@ mod tests {
             last_epoch: HashType::hash(b"newly certified"),
             ..fixture.epoch.clone()
         };
-        log.advance_epoch(&exact, &fixture.committee, signer)
-            .unwrap();
+        log.advance_epoch(
+            &exact,
+            &fixture.committee,
+            signer,
+            crate::wire::DEFAULT_MAX_FRAME_SIZE,
+        )
+        .unwrap();
         let mut mixed = log.state.clone();
         mixed.prepared = Some(fixture.qc(ViewVotePhase::Prepare, &fixture.vote(0, b"wrong epoch")));
         drop(log);
-        let open = |target| VerifiedViewLog::open(path.clone(), target, &fixture.committee, signer);
+        let open = |target| {
+            VerifiedViewLog::open(
+                path.clone(),
+                target,
+                &fixture.committee,
+                signer,
+                crate::wire::DEFAULT_MAX_FRAME_SIZE,
+            )
+        };
         assert!(open(&fixture.epoch).is_err());
         let different = EpochTarget {
             last_epoch: HashType::hash(b"other chain"),
@@ -1056,8 +1106,56 @@ mod tests {
         *bytes.last_mut().unwrap() ^= 1;
         fs::write(&path, bytes).unwrap();
         assert!(open(&exact).is_err());
-        write_state(&path, &mixed, signer).unwrap();
+        write_state(&path, &mixed, signer, crate::wire::DEFAULT_MAX_FRAME_SIZE).unwrap();
         assert!(open(&exact).is_err());
+    }
+
+    #[test]
+    fn verified_view_candidate_limit_supports_a_larger_durable_recovery() {
+        let fixture = Fixture::new();
+        let signer = fixture.signer();
+        let vote = fixture.vote(0, b"large candidate");
+        let mut proposal = fixture.proposal(&vote, None);
+        let (_, mut writer_block) = proposal.blocks.pop_first().unwrap();
+        writer_block.body.txs = vec![Transaction::new(vec![0x27; 33 * 1024 * 1024])];
+        writer_block.sign_with(signer);
+        proposal.blocks.insert(writer_block.hash, writer_block);
+
+        let default = crate::wire::DEFAULT_MAX_FRAME_SIZE;
+        let mut legacy =
+            VerifiedViewLog::in_memory(&fixture.epoch, &fixture.committee, signer, default)
+                .unwrap();
+        assert!(legacy.seal_proposal_prepare(&proposal, signer).is_err());
+        let mut memory =
+            VerifiedViewLog::in_memory(&fixture.epoch, &fixture.committee, signer, 2 * default)
+                .unwrap();
+        assert_eq!(
+            memory
+                .seal_proposal_prepare(&proposal, signer)
+                .unwrap()
+                .vote,
+            vote
+        );
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("view.borsh");
+        let open = |limit| {
+            VerifiedViewLog::open(
+                path.clone(),
+                &fixture.epoch,
+                &fixture.committee,
+                signer,
+                limit,
+            )
+        };
+        let mut journal = open(2 * default).unwrap();
+        journal.seal_proposal_prepare(&proposal, signer).unwrap();
+        let prepared = fixture.qc(ViewVotePhase::Prepare, &vote);
+        journal.seal_commit(&prepared, signer).unwrap();
+        drop(journal);
+        assert!(open(default).is_err());
+        let restored = open(2 * default).unwrap();
+        assert_eq!(restored.local_commit().unwrap().unwrap().vote, vote);
     }
 
     #[test]

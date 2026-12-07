@@ -306,6 +306,11 @@ impl NodeRuntime {
         } else {
             Vec::new()
         };
+        verified_epochs::checked_record_length(
+            &certified.epoch,
+            self.inner.verified_epoch_size_limits.archive,
+            0,
+        )?;
         self.prepare_bounded_epoch_ingress(&mut state, 1)?;
         if self.inner.background_verified_storage.is_none() {
             log.lock()
@@ -387,19 +392,45 @@ impl NodeRuntime {
         verify_candidate_blocks(parent, &blocks)?;
         let mut candidate =
             build_verified_epoch(parent, blocks, self.inner.consensus_node_removal_policy);
+        // Borsh encodes each signature's validator index as a u64. Reserve
+        // every committee share so a prepared candidate is always archivable.
+        let signature_bytes = (std::mem::size_of::<u64>() + crate::crypto::SIGNATURE_LENGTH)
+            .checked_mul(parent.body.verifiers.len())
+            .ok_or_else(|| BlossomError::WireProtocol("epoch certificate size overflow".into()))?;
+        verified_epochs::checked_record_length(
+            &candidate,
+            self.inner.verified_epoch_size_limits.archive,
+            signature_bytes,
+        )?;
         candidate.set_hash();
         Ok(candidate)
     }
 
+    pub(super) fn check_scheduled_view_writer_limits(&self, block: &Block) -> Result<()> {
+        if self.inner.verified_view_writer_limits_before.is_some() && self.uses_verified_views() {
+            self.check_view_writer_limits(block)?;
+        }
+        Ok(())
+    }
+
     fn check_view_writer_limits(&self, block: &Block) -> Result<()> {
-        if let Some(limit) = self.inner.verified_view_writer_payload_limit
+        let (payload_limit, block_limit) = match self.inner.verified_view_writer_limits_before {
+            Some((activation, payload, encoded)) if block.body.nonce < activation => {
+                (Some(payload), Some(encoded))
+            }
+            _ => (
+                self.inner.verified_view_writer_payload_limit,
+                self.inner.verified_view_writer_block_byte_limit,
+            ),
+        };
+        if let Some(limit) = payload_limit
             && !block_within_payload_limit(block, limit)
         {
             return Err(BlossomError::WireProtocol(format!(
                 "verified view block exceeds the {limit}-byte writer payload limit"
             )));
         }
-        if let Some(limit) = self.inner.verified_view_writer_block_byte_limit
+        if let Some(limit) = block_limit
             && !block_within_encoded_limit(block, limit)?
         {
             return Err(BlossomError::WireProtocol(format!(
@@ -579,7 +610,13 @@ mod tests {
             )]),
             vote,
         };
-        let mut journal = VerifiedViewLog::in_memory(&target, &committee, signer).unwrap();
+        let mut journal = VerifiedViewLog::in_memory(
+            &target,
+            &committee,
+            signer,
+            crate::wire::DEFAULT_MAX_FRAME_SIZE,
+        )
+        .unwrap();
         let decision = runtime
             .seal_verified_view_decision(&mut journal, proof, candidate)
             .unwrap();
@@ -881,6 +918,7 @@ mod tests {
             &target,
             &committee,
             signer,
+            crate::wire::DEFAULT_MAX_FRAME_SIZE,
         )
         .unwrap();
         let invalid_proof = ViewQuorum {
@@ -915,6 +953,7 @@ mod tests {
             &target,
             &committee,
             signer,
+            crate::wire::DEFAULT_MAX_FRAME_SIZE,
         )
         .unwrap();
         let decision = runtime
@@ -975,6 +1014,44 @@ mod tests {
         let runtime = NodeRuntime::try_new(config(directory.path(), identity)).unwrap();
         let stored = runtime.epochchain().epochchain.pop().unwrap();
         assert_eq!(borsh::to_vec(&stored).unwrap(), expected);
+    }
+
+    #[test]
+    fn verified_view_writer_limits_change_at_the_configured_nonce() {
+        let directory = tempfile::tempdir().unwrap();
+        let identity = NodeIdentity::generate("tcp", "127.0.0.1", 8080);
+        let runtime = NodeRuntime::try_new(
+            config(directory.path(), identity)
+                .with_verified_view_writer_payload_limit(128)
+                .with_verified_view_writer_block_byte_limit(32 * 1024)
+                .with_verified_view_writer_limits_before(Nonce::new(2), 32, 32 * 1024),
+        )
+        .unwrap();
+        let block = |target: &EpochTarget, length| {
+            let mut block = Block::empty_with_nonce(target.nonce);
+            block.body.last_epoch = target.last_epoch;
+            block
+                .body
+                .txs
+                .push(crate::Transaction::new(vec![0x57; length]));
+            block
+        };
+        let before = runtime.next_epoch_target().unwrap();
+        assert_eq!(before.nonce, Nonce::new(1));
+        assert!(runtime.submit_local_block(block(&before, 64)).is_err());
+        runtime.submit_local_block(block(&before, 32)).unwrap();
+        runtime.try_produce_dispatch(0).unwrap().unwrap();
+        runtime.tick_verified_views().unwrap();
+
+        let activation = runtime.next_epoch_target().unwrap();
+        assert_eq!(activation.nonce, Nonce::new(2));
+        runtime.submit_local_block(block(&activation, 64)).unwrap();
+        runtime.try_produce_dispatch(0).unwrap().unwrap();
+        runtime.tick_verified_views().unwrap();
+        assert_eq!(
+            *runtime.subscribe_epoch_commits().borrow(),
+            activation.nonce
+        );
     }
 
     #[test]

@@ -1602,6 +1602,7 @@ impl NodeRuntime {
                 });
             }
 
+            self.check_scheduled_view_writer_limits(&block)?;
             self.verify_block_integrity(&block)?;
             self.validate_block_service(&block)?;
             #[cfg(feature = "availability-gossip")]

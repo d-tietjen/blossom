@@ -119,6 +119,23 @@ mod verified_vote;
 pub use multi_group::MultiGroupRuntime;
 pub use verified_epochs::{ColdEpochStore, VerifiedEpochArchiveReader};
 
+const MAX_VERIFIED_EPOCH_BYTES: usize = 128 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug)]
+struct VerifiedEpochSizeLimits {
+    candidate: usize,
+    archive: usize,
+}
+
+impl Default for VerifiedEpochSizeLimits {
+    fn default() -> Self {
+        Self {
+            candidate: crate::wire::DEFAULT_MAX_FRAME_SIZE,
+            archive: verified_epochs::DEFAULT_MAX_RECORD_BYTES,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 /// Configuration used to construct one [`NodeRuntime`].
 ///
@@ -165,6 +182,8 @@ pub struct RuntimeConfig {
     verified_view_proposal_grace: std::time::Duration,
     verified_view_writer_payload_limit: Option<usize>,
     verified_view_writer_block_byte_limit: Option<usize>,
+    verified_view_writer_limits_before: Option<(Nonce, usize, usize)>,
+    verified_epoch_size_limits: Option<VerifiedEpochSizeLimits>,
     membership_lease_watermarks: BTreeMap<MembershipLeaseChallenge, MembershipLeaseWatermark>,
 }
 
@@ -196,6 +215,8 @@ impl RuntimeConfig {
             verified_view_proposal_grace: std::time::Duration::ZERO,
             verified_view_writer_payload_limit: None,
             verified_view_writer_block_byte_limit: None,
+            verified_view_writer_limits_before: None,
+            verified_epoch_size_limits: None,
             membership_lease_watermarks: BTreeMap::new(),
         }
     }
@@ -309,6 +330,8 @@ impl RuntimeConfig {
             verified_view_proposal_grace: std::time::Duration::ZERO,
             verified_view_writer_payload_limit: None,
             verified_view_writer_block_byte_limit: None,
+            verified_view_writer_limits_before: None,
+            verified_epoch_size_limits: None,
             membership_lease_watermarks,
         })
     }
@@ -434,6 +457,34 @@ impl RuntimeConfig {
         self
     }
 
+    /// Applies the previous checked writer limits before `activation_nonce`.
+    /// The application must commit the same activation and limits on every validator.
+    pub fn with_verified_view_writer_limits_before(
+        mut self,
+        activation_nonce: Nonce,
+        payload_bytes: usize,
+        encoded_block_bytes: usize,
+    ) -> Self {
+        self.verified_view_writer_limits_before =
+            Some((activation_nonce, payload_bytes, encoded_block_bytes));
+        self
+    }
+
+    /// Sets bounded signing-candidate and durable-record capacities for verified epochs.
+    /// Both must fit the configured Blossom peer frame and may not exceed 128 MiB.
+    /// A certified record's limit must leave room for the archive response envelope.
+    pub fn with_verified_epoch_size_limits(
+        mut self,
+        max_candidate_bytes: usize,
+        max_archive_record_bytes: usize,
+    ) -> Self {
+        self.verified_epoch_size_limits = Some(VerifiedEpochSizeLimits {
+            candidate: max_candidate_bytes,
+            archive: max_archive_record_bytes,
+        });
+        self
+    }
+
     /// Selects the quorum branching factor committed by a new genesis.
     pub fn with_quorum_size(mut self, quorum_size: QuorumSize) -> Self {
         self.quorum_size = quorum_size;
@@ -515,6 +566,8 @@ struct RuntimeInner {
     confirmed_only_signer: Option<ConfirmedOnlySigner>,
     verified_view_writer_payload_limit: Option<usize>,
     verified_view_writer_block_byte_limit: Option<usize>,
+    verified_view_writer_limits_before: Option<(Nonce, usize, usize)>,
+    verified_epoch_size_limits: VerifiedEpochSizeLimits,
     durable_block_store: Option<DurableBlockStore>,
     trusted_epoch_log: Option<TrustedEpochLog>,
     trusted_transition_lock: Mutex<()>,

@@ -11,7 +11,7 @@ mod offload;
 pub use offload::{ColdEpochStore, VerifiedEpochArchiveReader};
 
 const RECORD_VERSION: u16 = 1;
-const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const DEFAULT_MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
 
 pub(super) struct VerifiedEpochLog {
     directory: PathBuf,
@@ -115,6 +115,7 @@ impl VerifiedEpochLog {
         removal_policy: ConsensusNodeRemovalPolicy,
         bounded_history: Option<NonZeroUsize>,
         cold_store: Option<Arc<dyn ColdEpochStore>>,
+        max_record_bytes: usize,
     ) -> Result<(Self, EpochChain)> {
         if bounded_history.is_some() && snapshot.is_some() {
             return Err(storage_error(
@@ -122,7 +123,7 @@ impl VerifiedEpochLog {
             ));
         }
         validate_genesis_anchor(genesis, genesis.body.group_id)?;
-        let expected_genesis = encode_record(genesis)?;
+        let expected_genesis = encode_record(genesis, max_record_bytes)?;
         let directory = create_directory(directory)?;
         let exclusive = OpenOptions::new()
             .create(true)
@@ -132,7 +133,11 @@ impl VerifiedEpochLog {
             .open(directory.join(".lock"))
             .map_err(storage_error)?;
         exclusive.try_lock().map_err(storage_error)?;
-        let reader = VerifiedEpochArchiveReader::open(directory.clone(), cold_store)?;
+        let reader = VerifiedEpochArchiveReader::open_with_max_record_bytes(
+            directory.clone(),
+            cold_store,
+            max_record_bytes,
+        )?;
         let first_local = reader.first_local();
         let mut local_count = 0u64;
         let mut next_nonce = first_local;
@@ -238,7 +243,7 @@ impl VerifiedEpochLog {
                 .epochchain
                 .first()
                 .ok_or(BlossomError::EmptyEpochChain)?;
-            if encode_record(first)? != expected_genesis {
+            if encode_record(first, max_record_bytes)? != expected_genesis {
                 return Err(storage_error(
                     "snapshot does not match the configured genesis",
                 ));
@@ -402,8 +407,8 @@ impl VerifiedEpochLog {
             Ok(metadata) if metadata.is_file() => {
                 // A previous rename may have succeeded before a directory sync failed.
                 let file = File::open(&path).map_err(storage_error)?;
-                let bytes = read_record(&file)?;
-                if bytes != encode_record(epoch)? {
+                let bytes = read_record(&file, self.reader.max_record_bytes())?;
+                if bytes != encode_record(epoch, self.reader.max_record_bytes())? {
                     return Err(storage_error(
                         "existing epoch record has different contents",
                     ));
@@ -419,10 +424,7 @@ impl VerifiedEpochLog {
             Ok(_) => Err(storage_error("epoch record is not a regular file")),
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 let record = (RECORD_VERSION, epoch);
-                let encoded_len = borsh::object_length(&record).map_err(storage_error)?;
-                if encoded_len > MAX_RECORD_BYTES {
-                    return Err(storage_error("epoch record exceeds the length limit"));
-                }
+                let encoded_len = checked_record_length(epoch, self.reader.max_record_bytes(), 0)?;
                 let mut sha256 = None;
                 snapshot::write_runtime_file_atomic(&path, |writer| {
                     let mut hashing = HashingWriter {
@@ -531,7 +533,11 @@ fn record_path(directory: &Path, nonce: Nonce) -> PathBuf {
     directory.join(format!("{:020}.epoch", nonce.value()))
 }
 
-pub(super) fn read_archived_epoch(directory: &Path, nonce: Nonce) -> Result<Option<Epoch>> {
+pub(super) fn read_archived_epoch(
+    directory: &Path,
+    nonce: Nonce,
+    max_record_bytes: usize,
+) -> Result<Option<Epoch>> {
     let path = record_path(directory, nonce);
     match fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.is_file() => {}
@@ -544,7 +550,7 @@ pub(super) fn read_archived_epoch(directory: &Path, nonce: Nonce) -> Result<Opti
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(storage_error(error)),
     };
-    let bytes = read_record(&file)?;
+    let bytes = read_record(&file, max_record_bytes)?;
     decode_record(&bytes, nonce).map(Some)
 }
 
@@ -558,27 +564,36 @@ fn decode_record(bytes: &[u8], nonce: Nonce) -> Result<Epoch> {
     Ok(epoch)
 }
 
-fn encode_record(epoch: &Epoch) -> Result<Vec<u8>> {
-    let bytes = borsh::to_vec(&(RECORD_VERSION, epoch)).map_err(storage_error)?;
-    if bytes.len() > MAX_RECORD_BYTES {
-        return Err(storage_error("epoch record exceeds the length limit"));
-    }
-    Ok(bytes)
+pub(super) fn checked_record_length(
+    epoch: &Epoch,
+    max_record_bytes: usize,
+    extra_bytes: usize,
+) -> Result<usize> {
+    borsh::object_length(&(RECORD_VERSION, epoch))
+        .map_err(storage_error)?
+        .checked_add(extra_bytes)
+        .filter(|length| *length <= max_record_bytes)
+        .ok_or_else(|| storage_error("epoch record exceeds the length limit"))
 }
 
-fn read_record(file: &File) -> Result<Vec<u8>> {
+fn encode_record(epoch: &Epoch, max_record_bytes: usize) -> Result<Vec<u8>> {
+    checked_record_length(epoch, max_record_bytes, 0)?;
+    borsh::to_vec(&(RECORD_VERSION, epoch)).map_err(storage_error)
+}
+
+fn read_record(file: &File, max_record_bytes: usize) -> Result<Vec<u8>> {
     let metadata = file.metadata().map_err(storage_error)?;
     if !metadata.is_file() {
         return Err(storage_error("epoch record is not a regular file"));
     }
-    if metadata.len() > MAX_RECORD_BYTES as u64 {
+    if metadata.len() > max_record_bytes as u64 {
         return Err(storage_error("epoch record exceeds the length limit"));
     }
     let mut bytes = Vec::new();
-    file.take(MAX_RECORD_BYTES as u64 + 1)
+    file.take(max_record_bytes as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(storage_error)?;
-    if bytes.len() > MAX_RECORD_BYTES {
+    if bytes.len() > max_record_bytes {
         return Err(storage_error("epoch record exceeds the length limit"));
     }
     Ok(bytes)
@@ -663,6 +678,90 @@ mod tests {
     }
 
     #[test]
+    fn verified_epoch_large_archive_round_trips_through_cold_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let directory = dir.path().join("epochs");
+        let source = NodeRuntime::new(RuntimeConfig::new(NodeIdentity::generate(
+            "tcp",
+            "127.0.0.1",
+            8080,
+        )));
+        let large_nonce = commit(&source, &vec![0x52; DEFAULT_MAX_RECORD_BYTES]);
+        commit(&source, b"keep a local tail");
+        let chain = source.epochchain();
+        let genesis = &chain.epochchain[0];
+        let expected_hash = chain.epochchain[1].hash;
+        let policy = ConsensusNodeRemovalPolicy::disabled();
+        let store = Arc::new(MemoryColdEpochs::default());
+        let keep = NonZeroUsize::new(1).unwrap();
+        let capacity = DEFAULT_MAX_RECORD_BYTES * 2;
+        let (archive, _) = VerifiedEpochLog::open(
+            directory.clone(),
+            genesis,
+            Some(chain.clone()),
+            policy,
+            None,
+            Some(store.clone()),
+            capacity,
+        )
+        .unwrap();
+        let epoch = archive
+            .detached_range(1, 1, capacity)
+            .unwrap()
+            .read()
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(epoch.hash, expected_hash);
+        assert_eq!(
+            archive
+                .offload_plan(keep, NonZeroUsize::new(3).unwrap())
+                .unwrap()
+                .offload()
+                .unwrap(),
+            2
+        );
+        assert!(!record_path(&directory, large_nonce).exists());
+        let legacy =
+            VerifiedEpochArchiveReader::open(directory.clone(), Some(store.clone())).unwrap();
+        assert!(legacy.read(large_nonce).is_err());
+        let offline = VerifiedEpochArchiveReader::open_with_max_record_bytes(
+            directory.clone(),
+            Some(store.clone()),
+            capacity,
+        )
+        .unwrap();
+        assert_eq!(
+            decode_record(&offline.read(large_nonce).unwrap(), large_nonce)
+                .unwrap()
+                .hash,
+            expected_hash
+        );
+        drop(archive);
+
+        let (reopened, recovered) = VerifiedEpochLog::open(
+            directory,
+            genesis,
+            None,
+            policy,
+            Some(keep),
+            Some(store),
+            capacity,
+        )
+        .unwrap();
+        assert_eq!(recovered.epochchain.len(), 1);
+        assert_eq!(
+            reopened
+                .detached_range(1, 1, capacity)
+                .unwrap()
+                .read()
+                .unwrap()[0]
+                .hash,
+            expected_hash
+        );
+    }
+
+    #[test]
     fn cold_epoch_offload_reopens_and_authenticates_certified_history() {
         let dir = tempfile::tempdir().unwrap();
         let directory = dir.path().join("epochs");
@@ -685,6 +784,7 @@ mod tests {
             policy,
             None,
             Some(store.clone()),
+            DEFAULT_MAX_RECORD_BYTES,
         )
         .unwrap();
         let keep = NonZeroUsize::new(2).unwrap();
@@ -712,7 +812,16 @@ mod tests {
         );
         drop(log);
         assert!(
-            VerifiedEpochLog::open(directory.clone(), genesis, None, policy, None, None).is_err()
+            VerifiedEpochLog::open(
+                directory.clone(),
+                genesis,
+                None,
+                policy,
+                None,
+                None,
+                DEFAULT_MAX_RECORD_BYTES
+            )
+            .is_err()
         );
 
         let (reopened, recovered) = VerifiedEpochLog::open(
@@ -722,6 +831,7 @@ mod tests {
             policy,
             Some(keep),
             Some(store.clone()),
+            DEFAULT_MAX_RECORD_BYTES,
         )
         .unwrap();
         assert!(
@@ -822,7 +932,7 @@ mod tests {
 
         File::create(&next)
             .unwrap()
-            .set_len(MAX_RECORD_BYTES as u64 + 1)
+            .set_len(DEFAULT_MAX_RECORD_BYTES as u64 + 1)
             .unwrap();
         assert!(matches!(
             runtime.catch_up_archived_epoch(&archive),
@@ -830,7 +940,11 @@ mod tests {
         ));
 
         let genesis = runtime.epochchain().epochchain.pop().unwrap();
-        fs::write(&next, encode_record(&genesis).unwrap()).unwrap();
+        fs::write(
+            &next,
+            encode_record(&genesis, DEFAULT_MAX_RECORD_BYTES).unwrap(),
+        )
+        .unwrap();
         assert!(matches!(
             runtime.catch_up_archived_epoch(&archive),
             Err(BlossomError::Io(message)) if message.contains("invalid version or nonce")
@@ -842,7 +956,11 @@ mod tests {
         ));
         assert_eq!(commit(&other, b"certified in another group"), initial.nonce);
         let wrong_group = other.epochchain().epochchain.pop().unwrap();
-        fs::write(&next, encode_record(&wrong_group).unwrap()).unwrap();
+        fs::write(
+            &next,
+            encode_record(&wrong_group, DEFAULT_MAX_RECORD_BYTES).unwrap(),
+        )
+        .unwrap();
         assert_eq!(
             runtime.catch_up_archived_epoch(&archive).unwrap_err(),
             BlossomError::InvalidEpochNonce

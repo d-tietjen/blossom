@@ -938,6 +938,38 @@ impl NodeRuntime {
         mut config: RuntimeConfig,
         network_client: TcpServiceClient,
     ) -> Result<Self> {
+        let size_limits = config.verified_epoch_size_limits.unwrap_or_default();
+        if config.verified_epoch_size_limits.is_some() {
+            let frame_limit = crate::wire::configured_max_frame_size().min(u32::MAX as usize);
+            // Headroom for the v1 certified suffix, its vector and the wire envelope.
+            const ARCHIVE_RESPONSE_HEADROOM: usize = 1024;
+            if config.verified_epoch_log_path.is_none()
+                || frame_limit > MAX_VERIFIED_EPOCH_BYTES
+                || !(1..=MAX_VERIFIED_EPOCH_BYTES.min(frame_limit)).contains(&size_limits.candidate)
+                || !(1..=MAX_VERIFIED_EPOCH_BYTES
+                    .min(frame_limit.saturating_sub(ARCHIVE_RESPONSE_HEADROOM)))
+                    .contains(&size_limits.archive)
+            {
+                return Err(BlossomError::InvalidConfiguration(
+                    "verified epoch size limits require an archive and must fit the bounded peer frame".into(),
+                ));
+            }
+        }
+        if let Some((nonce, payload, encoded_block)) = config.verified_view_writer_limits_before
+            && (nonce == Nonce::default()
+                || payload == 0
+                || payload > encoded_block
+                || config
+                    .verified_view_writer_payload_limit
+                    .is_none_or(|limit| payload > limit)
+                || config
+                    .verified_view_writer_block_byte_limit
+                    .is_none_or(|limit| encoded_block > limit))
+        {
+            return Err(BlossomError::InvalidConfiguration(
+                "the previous verified writer limits must be positive, ordered, and no larger than the activated limits".into(),
+            ));
+        }
         if config.trust_mode.is_high_availability() {
             return Err(BlossomError::InvalidConfiguration(
                 "high-availability mode uses HighAvailabilityRuntime, not NodeRuntime".to_string(),
@@ -1052,6 +1084,7 @@ impl NodeRuntime {
                 config.consensus_node_removal_policy,
                 config.bounded_verified_history,
                 config.cold_epoch_store.take(),
+                size_limits.archive,
             )?;
             if activation.is_none() {
                 reject_background_signer_guard(&path)?;
@@ -1312,6 +1345,8 @@ impl NodeRuntime {
                 confirmed_only_signer,
                 verified_view_writer_payload_limit: config.verified_view_writer_payload_limit,
                 verified_view_writer_block_byte_limit: config.verified_view_writer_block_byte_limit,
+                verified_view_writer_limits_before: config.verified_view_writer_limits_before,
+                verified_epoch_size_limits: size_limits,
                 durable_block_store,
                 trusted_epoch_log,
                 trusted_transition_lock: Mutex::new(()),

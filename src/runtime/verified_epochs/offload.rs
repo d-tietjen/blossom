@@ -46,14 +46,29 @@ struct ColdPrefix {
 pub struct VerifiedEpochArchiveReader {
     directory: PathBuf,
     cold: Option<Arc<ColdPrefix>>,
+    max_record_bytes: usize,
 }
 
 impl VerifiedEpochArchiveReader {
     /// Opens the local archive with its matching optional cold backend.
     pub fn open(directory: PathBuf, store: Option<Arc<dyn ColdEpochStore>>) -> Result<Self> {
+        Self::open_with_max_record_bytes(directory, store, DEFAULT_MAX_RECORD_BYTES)
+    }
+
+    /// Opens an archive using the verified runtime's configured record capacity.
+    /// Offline replay uses this bound without requiring a configured network frame.
+    pub fn open_with_max_record_bytes(
+        directory: PathBuf,
+        store: Option<Arc<dyn ColdEpochStore>>,
+        max_record_bytes: usize,
+    ) -> Result<Self> {
+        if !(1..=MAX_VERIFIED_EPOCH_BYTES).contains(&max_record_bytes) {
+            return Err(storage_error("invalid verified archive record capacity"));
+        }
         let mut reader = Self {
             directory,
             cold: None,
+            max_record_bytes,
         };
         let marker = reader.marker()?;
         if let Some(store) = store {
@@ -77,6 +92,10 @@ impl VerifiedEpochArchiveReader {
         Ok(reader)
     }
 
+    pub(super) fn max_record_bytes(&self) -> usize {
+        self.max_record_bytes
+    }
+
     /// Reads the exact versioned record for an epoch from local disk or storage.
     pub fn read(&self, nonce: Nonce) -> Result<Vec<u8>> {
         self.read_bounded(nonce, None)
@@ -87,10 +106,13 @@ impl VerifiedEpochArchiveReader {
         nonce: Nonce,
         expected_len: Option<usize>,
     ) -> Result<Vec<u8>> {
+        if expected_len.is_some_and(|length| length > self.max_record_bytes) {
+            return Err(storage_error("epoch record exceeds the length limit"));
+        }
         match self.open_local(nonce) {
             Ok(file) => match expected_len {
                 Some(length) => read_authenticated_record(&file, length),
-                None => read_record(&file),
+                None => read_record(&file, self.max_record_bytes),
             },
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 let Some(cold) = &self.cold else {
@@ -106,7 +128,7 @@ impl VerifiedEpochArchiveReader {
                 if nonce.value() >= first_local {
                     return Err(storage_error(error));
                 }
-                let limit = expected_len.unwrap_or(MAX_RECORD_BYTES);
+                let limit = expected_len.unwrap_or(self.max_record_bytes);
                 let bytes = cold.store.read(nonce, limit).map_err(storage_error)?;
                 if bytes.len() > limit {
                     return Err(storage_error("cold epoch record exceeds the length limit"));

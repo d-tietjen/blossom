@@ -349,7 +349,12 @@ impl NodeRuntime {
             .checked_add(1)
             .map(Nonce::new)
             .ok_or(BlossomError::InvalidEpochNonce)?;
-        let Some(epoch) = verified_epochs::read_archived_epoch(directory, next_nonce)? else {
+        let Some(epoch) = verified_epochs::read_archived_epoch(
+            directory,
+            next_nonce,
+            self.inner.verified_epoch_size_limits.archive,
+        )?
+        else {
             return Ok(false);
         };
         self.install_certified_suffix(
@@ -389,6 +394,18 @@ impl NodeRuntime {
         suffix.validate_from(local_tip, self.inner.consensus_node_removal_policy)?;
         if suffix.epochs.is_empty() {
             return Ok(false);
+        }
+        if self.inner.verified_epoch_log.is_some() {
+            for epoch in &suffix.epochs {
+                verified_epochs::checked_record_length(
+                    epoch,
+                    self.inner.verified_epoch_size_limits.archive,
+                    0,
+                )?;
+                for block in epoch.body.blocks.values() {
+                    self.check_scheduled_view_writer_limits(block)?;
+                }
+            }
         }
         self.prepare_bounded_epoch_ingress(&mut state, suffix.epochs.len())?;
         self.append_verified_epochs(&state.epochchain, &suffix.epochs)?;

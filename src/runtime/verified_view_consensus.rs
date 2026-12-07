@@ -214,7 +214,13 @@ impl VerifiedViewService {
             return Ok(false);
         }
         let voter = runtime.self_node().public_key();
-        let log = VerifiedViewLog::restore_for_target(path.clone(), target, &committee, voter)?;
+        let log = VerifiedViewLog::restore_for_target(
+            path.clone(),
+            target,
+            &committee,
+            voter,
+            runtime.inner.verified_epoch_size_limits.candidate,
+        )?;
         self.scanned_target = Some(current.clone());
         let Some(log) = log else {
             return Ok(false);
@@ -240,9 +246,12 @@ impl VerifiedViewService {
                 .signer
                 .as_ref()
                 .ok_or(BlossomError::MissingSecretKey)?;
+            let limit = runtime.inner.verified_epoch_size_limits.candidate;
             let log = match &self.path {
-                Some(path) => VerifiedViewLog::open(path.clone(), &target, &committee, signer)?,
-                None => VerifiedViewLog::in_memory(&target, &committee, signer)?,
+                Some(path) => {
+                    VerifiedViewLog::open(path.clone(), &target, &committee, signer, limit)?
+                }
+                None => VerifiedViewLog::in_memory(&target, &committee, signer, limit)?,
             };
             self.consensus = Some(VerifiedViewConsensus::new(
                 target,
@@ -561,7 +570,12 @@ impl VerifiedViewConsensus {
         if self.proposal.is_none()
             && let Some(proposal) = self.log.local_prepare_proposal()?.cloned()
         {
-            check_candidate_transport(&proposal.vote, &proposal.blocks, &self.committee)?;
+            check_candidate_transport(
+                &proposal.vote,
+                &proposal.blocks,
+                &self.committee,
+                runtime.inner.verified_epoch_size_limits.candidate,
+            )?;
             let candidate = self.candidate(
                 runtime,
                 &proposal.vote,
@@ -592,7 +606,12 @@ impl VerifiedViewConsensus {
             .as_ref()
             .ok_or(BlossomError::MissingSecretKey)?;
         if let Some(proposal) = self.log.highest_prepared_proposal()? {
-            check_candidate_transport(&proposal.vote, &proposal.blocks, &self.committee)?;
+            check_candidate_transport(
+                &proposal.vote,
+                &proposal.blocks,
+                &self.committee,
+                runtime.inner.verified_epoch_size_limits.candidate,
+            )?;
         }
         self.log.enter_view(view, signer)?;
         self.clear_votes();
@@ -688,7 +707,12 @@ impl VerifiedViewConsensus {
             view,
             candidate: candidate.hash(),
         };
-        check_candidate_transport(&vote, candidate.blocks(), &self.committee)?;
+        check_candidate_transport(
+            &vote,
+            candidate.blocks(),
+            &self.committee,
+            runtime.inner.verified_epoch_size_limits.candidate,
+        )?;
         let proposal = ViewProposal::sign(vote, candidate.blocks().clone(), proof, signer)?;
         Ok(Some(ValidatedViewProposal {
             proposal,
@@ -723,7 +747,12 @@ impl VerifiedViewConsensus {
                 Err(BlossomError::FailedConsensus)
             };
         }
-        check_candidate_transport(&proposal.vote, &proposal.blocks, &self.committee)?;
+        check_candidate_transport(
+            &proposal.vote,
+            &proposal.blocks,
+            &self.committee,
+            runtime.inner.verified_epoch_size_limits.candidate,
+        )?;
         let candidate = self.candidate(
             runtime,
             &proposal.vote,
@@ -1018,13 +1047,13 @@ fn view_length_overflow() -> BlossomError {
     BlossomError::WireProtocol("verified view wire length overflow".into())
 }
 
-fn check_view_frame(envelope: &ViewEnvelope, extra_bytes: usize) -> Result<()> {
+fn check_view_frame(envelope: &ViewEnvelope, extra_bytes: usize, limit: usize) -> Result<()> {
     let envelope_len = encoded_len(envelope)?;
     let payload = view_payload_base()?
         .checked_add(envelope_len)
         .and_then(|size| size.checked_add(extra_bytes))
         .ok_or_else(view_length_overflow)?;
-    if payload > view_payload_limit() {
+    if payload > limit {
         return Err(BlossomError::InvalidFrameSize(payload));
     }
     Ok(())
@@ -1062,7 +1091,9 @@ fn check_candidate_transport(
     vote: &ViewVote,
     blocks: &Blocks,
     committee: &BTreeSet<PubKey>,
+    max_candidate_bytes: usize,
 ) -> Result<()> {
+    let limit = view_payload_limit().min(max_candidate_bytes);
     let reporter = *committee.first().ok_or(BlossomError::FailedConsensus)?;
     let block_bytes = block_wire_growth(blocks)?;
     let signature = Signature::default();
@@ -1079,6 +1110,7 @@ fn check_candidate_transport(
             blocks: Blocks::new(),
         },
         block_bytes,
+        limit,
     )?;
     let next_view = vote.view.saturating_add(1);
     let report = ViewChangeReport {
@@ -1094,6 +1126,7 @@ fn check_candidate_transport(
             prepared_blocks: Some(Blocks::new()),
         },
         block_bytes,
+        limit,
     )?;
 
     // A prepared candidate must still fit a future proposal even if every
@@ -1118,6 +1151,7 @@ fn check_candidate_transport(
             signature,
         }),
         extra,
+        limit,
     )
 }
 
@@ -1128,6 +1162,7 @@ fn check_decision_transport(proof: &ViewQuorum, blocks: &Blocks) -> Result<()> {
             blocks: Blocks::new(),
         },
         block_wire_growth(blocks)?,
+        view_payload_limit(),
     )?;
     check_view_frame(
         &ViewEnvelope::Portable {
@@ -1143,6 +1178,7 @@ fn check_decision_transport(proof: &ViewQuorum, blocks: &Blocks) -> Result<()> {
             },
         },
         0,
+        view_payload_limit(),
     )
 }
 
@@ -1340,7 +1376,13 @@ mod tests {
         let runtime = NodeRuntime::try_new(config).unwrap();
         let (target, committee) = runtime.verified_view_context().unwrap();
         let signer = writers[0].signer().unwrap();
-        let log = VerifiedViewLog::in_memory(&target, &committee, &signer).unwrap();
+        let log = VerifiedViewLog::in_memory(
+            &target,
+            &committee,
+            &signer,
+            crate::wire::DEFAULT_MAX_FRAME_SIZE,
+        )
+        .unwrap();
         let mut consensus = VerifiedViewConsensus::new(
             target.clone(),
             committee,
@@ -1376,7 +1418,13 @@ mod tests {
             last_epoch: HashType::default(),
             nonce: Nonce::new(1),
         };
-        let log = VerifiedViewLog::in_memory(&target, &committee, &keys[0].signer()).unwrap();
+        let log = VerifiedViewLog::in_memory(
+            &target,
+            &committee,
+            &keys[0].signer(),
+            crate::wire::DEFAULT_MAX_FRAME_SIZE,
+        )
+        .unwrap();
         let grace = Duration::from_millis(400);
         let mut consensus =
             VerifiedViewConsensus::new(target, committee, log, Duration::from_secs(2), grace);
@@ -1427,6 +1475,7 @@ mod tests {
                 &target,
                 &committee,
                 &signer,
+                crate::wire::DEFAULT_MAX_FRAME_SIZE,
             )
             .unwrap()
         };
