@@ -364,7 +364,7 @@ impl NodeRuntime {
             return Ok(None);
         }
         let target = self.next_epoch_target()?;
-        if &target != required_target {
+        if &target != required_target || !self.epoch_signing_permitted(&target) {
             return Ok(None);
         }
         let retry_complete = self
@@ -657,6 +657,9 @@ impl NodeRuntime {
                 .expect("trusted transition lock poisoned")
         });
         let target = self.next_epoch_target()?;
+        if !self.epoch_signing_permitted(&target) {
+            return Ok(None);
+        }
         let self_node = self.self_node();
         if !self.inner.trust_mode.is_trusted() {
             let mut state = self.inner.state.write().expect("state lock poisoned");
@@ -1025,6 +1028,9 @@ impl NodeRuntime {
             ));
         }
         let target = self.next_epoch_target()?;
+        if !self.epoch_signing_permitted(&target) {
+            return Ok(None);
+        }
         let self_node = self.self_node();
         {
             let mut state = self.inner.state.write().expect("state lock poisoned");
@@ -1132,6 +1138,9 @@ impl NodeRuntime {
             ));
         }
         let target = self.next_epoch_target()?;
+        if !self.epoch_signing_permitted(&target) {
+            return Ok(None);
+        }
         let self_node = self.self_node();
         let body = {
             let state = self.inner.state.read().expect("state lock poisoned");

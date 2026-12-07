@@ -449,7 +449,7 @@ impl TcpNode {
             );
             tick.epoch_started_broadcasts += 1;
         }
-        if self.runtime.next_epoch_target()? != *drive_target {
+        if !self.runtime.can_sign_epoch_target(drive_target)? {
             return Ok(tick);
         }
         let drive_prefill = config.drive_prefill

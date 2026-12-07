@@ -390,7 +390,11 @@ impl RuntimeConfig {
         self
     }
 
-    /// Enables verified single-round signing with only certified epochs stored.
+    /// Enables verified signing with only certified epochs stored.
+    ///
+    /// Single-round committees use the verified view protocol. Overlay
+    /// committees use in-memory dispatch and commit locks under the same
+    /// durable epoch fence across all rounds.
     /// `path` is the exclusive signer activation marker. Set `allow_initialize`
     /// only when provisioning a new signer against a fresh genesis. Reopening
     /// an activated signer requires a newer durable certificate before it can

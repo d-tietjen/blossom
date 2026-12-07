@@ -451,6 +451,82 @@ fn confirmed_only_restart_resumes_after_a_durable_certificate() {
 }
 
 #[cfg(test)]
+#[test]
+fn confirmed_overlay_reservation_fences_every_round_after_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let marker = directory.path().join("signer");
+    let epochs = directory.path().join("epochs");
+    let group = ConsensusGroupId::named("confirmed-overlay-restart");
+    let identities: Vec<_> = (0..12)
+        .map(|index| NodeIdentity::generate("tcp", "127.0.0.1", 18000 + index))
+        .collect();
+    let genesis = genesis_epoch_for_group(group, identities.iter().map(NodeIdentity::public_only));
+    let configure = |initialize| {
+        let mut config = RuntimeConfig::for_group(identities[0].clone(), group)
+            .with_verified_epoch_log_path(&epochs)
+            .with_confirmed_only_signing(&marker, std::time::Duration::from_secs(2), initialize)
+            .with_background_verified_storage(NonZeroU64::new(4).unwrap());
+        config.genesis = Some(genesis.clone());
+        config
+    };
+
+    let runtime = NodeRuntime::try_new(configure(true)).unwrap();
+    assert_eq!(runtime.quorum_round_count().unwrap(), 2);
+    assert!(!runtime.uses_verified_views());
+    let target = runtime.next_epoch_target().unwrap();
+    assert!(runtime.can_sign_epoch_target(&target).unwrap());
+    runtime.dispatch_local_block(0).unwrap();
+    drop(runtime);
+
+    let reopened = NodeRuntime::try_new(configure(false)).unwrap();
+    for round in 0..2 {
+        assert!(reopened.try_produce_dispatch(round).unwrap().is_none());
+        assert!(reopened.try_produce_verification(round).unwrap().is_none());
+        assert!(reopened.try_produce_proposal(round).unwrap().is_none());
+        assert!(reopened.try_produce_commit(round).unwrap().is_none());
+    }
+    assert!(!reopened.can_sign_epoch_target(&target).unwrap());
+    let anchor = reopened.epochchain().epochchain.pop().unwrap();
+    let mut certified = Vec::new();
+    for _ in 0..4 {
+        let parent = certified.last().unwrap_or(&anchor);
+        let mut epoch = crate::state::build_verified_epoch(
+            parent,
+            BTreeMap::new(),
+            ConsensusNodeRemovalPolicy::disabled(),
+        );
+        epoch.set_hash();
+        for identity in &identities {
+            let rank = parent
+                .body
+                .verifiers
+                .get_index_from_key(&identity.public_key())
+                .unwrap();
+            epoch
+                .signatures
+                .insert(rank, identity.signer().unwrap().sign(epoch.hash.as_ref()));
+        }
+        certified.push(epoch);
+    }
+    assert!(
+        reopened
+            .catch_up_certified_suffix(CertifiedEpochSuffix {
+                version: CERTIFIED_EPOCH_SUFFIX_VERSION,
+                group_id: group,
+                anchor_hash: anchor.hash,
+                anchor_nonce: anchor.body.nonce,
+                epochs: certified,
+            })
+            .unwrap()
+    );
+    while reopened.flush_verified_epoch_archive().unwrap() {}
+    assert!(reopened.refresh_confirmed_signing_window().unwrap());
+    let next = reopened.next_epoch_target().unwrap();
+    assert_eq!(next.nonce, Nonce::new(5));
+    assert!(reopened.can_sign_epoch_target(&next).unwrap());
+}
+
+#[cfg(test)]
 fn advance_confirmed_fixture(runtime: &NodeRuntime, identity: &NodeIdentity, through: u64) {
     let anchor = runtime.epochchain().epochchain.pop().unwrap();
     let signer = identity.signer().unwrap();
@@ -917,7 +993,17 @@ impl NodeRuntime {
             });
         }
         let group_id = genesis.body.group_id;
-        let activation = if let Some((path, _, allow_initialize)) = &config.confirmed_only_signing {
+        let activation = if let Some((path, timeout, allow_initialize)) =
+            &config.confirmed_only_signing
+        {
+            if signer.is_none() {
+                return Err(BlossomError::MissingSecretKey);
+            }
+            if timeout.is_zero() || *timeout > std::time::Duration::from_secs(60) {
+                return Err(BlossomError::InvalidConfiguration(
+                    "confirmed-only signing requires a timeout up to 60 seconds".into(),
+                ));
+            }
             if config.trust_mode != TrustMode::Verified
                 || config.mode != RuntimeMode::Consensus
                 || config.verified_vote_log_path.is_some()
@@ -1118,24 +1204,34 @@ impl NodeRuntime {
             .epochchain
             .last()
             .ok_or(BlossomError::EmptyEpochChain)?;
+        let committee = &committed_epoch.body.verifiers;
+        if activation.is_some() && !committee.contains_key(&state.self_node.public_key()) {
+            return Err(BlossomError::InvalidConfiguration(
+                "confirmed-only signing requires a validator in the committed roster".into(),
+            ));
+        }
+        let single_round = committee.len() <= committed_parameters.quorum_size.get();
         let view_configuration = config
             .verified_view_log
             .take()
             .map(|(path, timeout)| (Some(path), timeout))
             .or_else(|| {
-                config
-                    .confirmed_only_signing
-                    .take()
-                    .map(|(_, timeout, _)| (None, timeout))
+                if single_round {
+                    config
+                        .confirmed_only_signing
+                        .take()
+                        .map(|(_, timeout, _)| (None, timeout))
+                } else {
+                    None
+                }
             });
         let verified_views = if let Some((path, timeout)) = view_configuration {
-            let committee: BTreeSet<_> = committed_epoch.body.verifiers.keys().copied().collect();
             if config.trust_mode != TrustMode::Verified
                 || config.mode != RuntimeMode::Consensus
                 || verified_epoch_log.is_none()
                 || (activation.is_none() && verified_vote_log.is_none())
-                || committee.len() > committed_parameters.quorum_size.get()
-                || !committee.contains(&state.self_node.public_key())
+                || !single_round
+                || !committee.contains_key(&state.self_node.public_key())
                 || timeout.is_zero()
                 || timeout > std::time::Duration::from_secs(60)
             {
