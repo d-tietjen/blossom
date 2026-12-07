@@ -255,6 +255,14 @@ impl NodeRuntime {
 
     /// Validates and buffers a dispatch for the next consensus epoch.
     pub fn receive_prefill_dispatch(&self, dispatch: Dispatch) -> Result<MessageReceipt> {
+        self.receive_prefill_dispatch_with_progress(dispatch)
+            .map(|(receipt, _)| receipt)
+    }
+
+    pub(crate) fn receive_prefill_dispatch_with_progress(
+        &self,
+        dispatch: Dispatch,
+    ) -> Result<(MessageReceipt, bool)> {
         let started = self.inner.telemetry.epoch_trace_start();
         let span = self.start_telemetry_span(header_telemetry_meta(
             "prefill_dispatch",
@@ -283,6 +291,9 @@ impl NodeRuntime {
             self.verify_dispatch_payload(&dispatch.header, &dispatch.body)?;
             self.persist_blocks_if_configured(dispatch.body.blocks.values())?;
             let mut state = self.inner.state.write().expect("state lock poisoned");
+            let fresh = state
+                .prefill_dispatches(&dispatch.header.last_epoch, dispatch.header.nonce)
+                .is_none_or(|records| !records.contains_key(&dispatch.header.sender));
             let blocks = state.record_prefill_dispatch(&dispatch)?;
             drop(state);
             self.trace_writer_accepted(
@@ -292,7 +303,7 @@ impl NodeRuntime {
                 started,
                 "prefill_dispatch",
             );
-            Ok(MessageReceipt::accepted("prefill_dispatch"))
+            Ok((MessageReceipt::accepted("prefill_dispatch"), fresh))
         })();
         self.finish_telemetry_span(span, &result);
         result

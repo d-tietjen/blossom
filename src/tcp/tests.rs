@@ -143,6 +143,34 @@ async fn verified_decision_delivery_uses_proof_first_and_falls_back_on_rejection
         panic!("expected a decision followed by its portable share");
     };
     let combined = WireRequest::VerifiedViews(messages.clone());
+    let notification_dir = tempfile::tempdir().unwrap();
+    let notification_peer = verified_node(identity.clone(), notification_dir.path());
+    assert!(matches!(
+        notification_peer
+            .handle_request_frame(WireRequestFrame::Request(combined.clone()))
+            .await
+            .unwrap(),
+        WireResponse::Ok
+    ));
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        notification_peer.wait_for_consensus_work(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        notification_peer
+            .handle_request_frame(WireRequestFrame::Request(combined.clone()))
+            .await
+            .unwrap(),
+        WireResponse::Ok
+    ));
+    assert!(
+        tokio::time::timeout(Duration::ZERO, notification_peer.wait_for_consensus_work(),)
+            .await
+            .is_err()
+    );
+
     let compact = WireRequest::VerifiedViews(vec![
         ViewEnvelope::Decision {
             proof: proof.clone(),

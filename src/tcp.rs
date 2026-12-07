@@ -338,7 +338,7 @@ impl TcpNode {
             if config.event_driven {
                 tokio::select! {
                     _ = interval.tick() => {}
-                    _ = self.driver_notify.notified() => {}
+                    _ = self.wait_for_consensus_work() => {}
                 }
             } else {
                 interval.tick().await;
@@ -384,6 +384,14 @@ impl TcpNode {
                 }
             }
         }
+    }
+
+    /// Waits for a coalesced notification that a peer supplied consensus work.
+    ///
+    /// A custom driver should have a single consumer and keep a timer for
+    /// deadline checks and transport retry. The wait is cancellation safe.
+    pub async fn wait_for_consensus_work(&self) {
+        self.driver_notify.notified().await;
     }
 
     pub async fn drive_consensus_once(
@@ -1168,7 +1176,8 @@ impl TcpNode {
     ) -> Result<WireResponse> {
         match request {
             WireRequestFrame::Request(request) => {
-                let drives_consensus = request_drives_consensus(&request);
+                let drives_consensus =
+                    request_drives_consensus(&request, self.runtime.uses_verified_views());
                 let response = self.handle_request_admitted(request, permit).await;
                 if drives_consensus && response.is_ok() {
                     self.driver_notify.notify_one();
@@ -1176,10 +1185,11 @@ impl TcpNode {
                 response
             }
             WireRequestFrame::HotDispatch(dispatch) => {
-                let response =
-                    WireResponse::MessageReceipt(self.runtime.receive_hot_dispatch(dispatch)?);
-                self.driver_notify.notify_one();
-                Ok(response)
+                let response = self.runtime.receive_hot_dispatch(dispatch)?;
+                if response.kind != "dispatch_replay" {
+                    self.driver_notify.notify_one();
+                }
+                Ok(WireResponse::MessageReceipt(response))
             }
         }
     }
@@ -1207,9 +1217,25 @@ impl TcpNode {
                 if group_id != self.runtime.group_id() {
                     return Err(unknown_group(group_id));
                 }
-                handle_runtime_request(&self.runtime, &self.services, *request, permit).await
+                handle_runtime_request(
+                    &self.runtime,
+                    &self.services,
+                    *request,
+                    permit,
+                    Some(&self.driver_notify),
+                )
+                .await
             }
-            request => handle_runtime_request(&self.runtime, &self.services, request, permit).await,
+            request => {
+                handle_runtime_request(
+                    &self.runtime,
+                    &self.services,
+                    request,
+                    permit,
+                    Some(&self.driver_notify),
+                )
+                .await
+            }
         }
     }
 }
@@ -1226,17 +1252,11 @@ fn epoch_started_failure(receipt: &BroadcastReceipt) -> Option<(crate::PubKey, S
     Some((receipt.target, error))
 }
 
-fn request_drives_consensus(request: &WireRequest) -> bool {
+fn request_drives_consensus(request: &WireRequest, verified_views: bool) -> bool {
     match request {
-        WireRequest::Group { request, .. } => request_drives_consensus(request),
-        WireRequest::RegisterService(_)
-        | WireRequest::SubmitBlock(_)
-        | WireRequest::PrefillDispatch(_)
-        | WireRequest::Message(_)
-        | WireRequest::VerifiedViews(_)
-        | WireRequest::SendNonce(_)
-        | WireRequest::BlockNonce(_)
-        | WireRequest::SendBlock(_) => true,
+        WireRequest::Group { request, .. } => request_drives_consensus(request, verified_views),
+        WireRequest::SubmitBlock(_) | WireRequest::SendBlock(_) => true,
+        WireRequest::RegisterService(_) | WireRequest::Message(_) => !verified_views,
         _ => false,
     }
 }
@@ -1457,7 +1477,8 @@ impl TcpMultiGroupNode {
                         Ok(WireResponse::Application(handler(group_id, request).await?))
                     }
                     request => {
-                        handle_runtime_request(&runtime, &self.services, request, permit).await
+                        handle_runtime_request(&runtime, &self.services, request, permit, None)
+                            .await
                     }
                 }
             }
@@ -1473,7 +1494,7 @@ impl TcpMultiGroupNode {
             }
             request => {
                 let runtime = self.runtime.root_runtime();
-                handle_runtime_request(&runtime, &self.services, request, permit).await
+                handle_runtime_request(&runtime, &self.services, request, permit, None).await
             }
         }
     }
@@ -1484,6 +1505,7 @@ async fn handle_runtime_request(
     services: &TcpServiceClient,
     request: WireRequest,
     permit: Option<&CertifiedSuffixPermit>,
+    progress: Option<&Notify>,
 ) -> Result<WireResponse> {
     match request {
         WireRequest::Health => Ok(WireResponse::Health(NodeHealth::new(
@@ -1588,9 +1610,13 @@ async fn handle_runtime_request(
         WireRequest::Dispatch { round } => {
             Ok(WireResponse::Dispatch(runtime.dispatch_local_block(round)?))
         }
-        WireRequest::PrefillDispatch(dispatch) => Ok(WireResponse::MessageReceipt(
-            runtime.receive_prefill_dispatch(dispatch)?,
-        )),
+        WireRequest::PrefillDispatch(dispatch) => {
+            let (receipt, advanced) = runtime.receive_prefill_dispatch_with_progress(dispatch)?;
+            if advanced && let Some(progress) = progress {
+                progress.notify_one();
+            }
+            Ok(WireResponse::MessageReceipt(receipt))
+        }
         WireRequest::Message(message) => match message {
             Msg::EchoRequest(request) => {
                 let redispatch = runtime.respond_to_echo_request(&request)?;
@@ -1602,7 +1628,11 @@ async fn handle_runtime_request(
             )),
         },
         WireRequest::VerifiedViews(messages) => {
-            runtime.receive_verified_views(messages)?;
+            if runtime.receive_verified_views(messages)?
+                && let Some(progress) = progress
+            {
+                progress.notify_one();
+            }
             Ok(WireResponse::Ok)
         }
         WireRequest::SendNonce(_) | WireRequest::BlockNonce(_) => Ok(WireResponse::Ok),

@@ -144,7 +144,7 @@ impl NodeRuntime {
         }
     }
 
-    pub(crate) fn receive_verified_views(&self, envelopes: Vec<ViewEnvelope>) -> Result<()> {
+    pub(crate) fn receive_verified_views(&self, envelopes: Vec<ViewEnvelope>) -> Result<bool> {
         if envelopes.is_empty() || envelopes.len() > 6 {
             return Err(BlossomError::WireProtocol(
                 "invalid number of verified view messages".into(),
@@ -158,9 +158,10 @@ impl NodeRuntime {
         let mut state = state.lock().map_err(view_lock_error)?;
         let portable_quorum = state.portable_quorum.clone();
         let state = state.consensus(self)?;
+        let mut advanced = false;
         for envelope in envelopes {
             let portable = matches!(&envelope, ViewEnvelope::Portable { .. });
-            state.receive(self, envelope)?;
+            advanced |= state.receive(self, envelope)?;
             if portable && let Some(decision) = state.portable_decision_with_quorum() {
                 let vote = &decision.proof().vote;
                 portable_quorum.send_if_modified(|ready| {
@@ -174,7 +175,7 @@ impl NodeRuntime {
                 });
             }
         }
-        Ok(())
+        Ok(advanced)
     }
 }
 
@@ -331,7 +332,11 @@ impl VerifiedViewConsensus {
         }
     }
 
-    pub(super) fn receive(&mut self, runtime: &NodeRuntime, envelope: ViewEnvelope) -> Result<()> {
+    pub(super) fn receive(
+        &mut self,
+        runtime: &NodeRuntime,
+        envelope: ViewEnvelope,
+    ) -> Result<bool> {
         self.sync(runtime)?;
         runtime.ensure_epoch_signing_permitted(&self.target)?;
         let current = self.log.current_view()?;
@@ -343,10 +348,10 @@ impl VerifiedViewConsensus {
             ViewEnvelope::Proposal(_) | ViewEnvelope::ViewChange { .. }
                 if (current..=current.saturating_add(1)).contains(&envelope.view()) => {}
             _ if envelope.view() == current => {}
-            _ => return Ok(()),
+            _ => return Ok(false),
         }
         envelope.verify(&self.target, &self.committee)?;
-        match envelope {
+        let advanced = match envelope {
             ViewEnvelope::ViewChange {
                 view,
                 reporter,
@@ -363,16 +368,32 @@ impl VerifiedViewConsensus {
                     )?;
                 }
                 let reports = self.reports.entry(view).or_default();
-                reports.entry(reporter).or_insert(ReportWithBlocks {
-                    report,
-                    blocks: prepared_blocks,
-                });
+                let fresh = if let Entry::Vacant(entry) = reports.entry(reporter) {
+                    entry.insert(ReportWithBlocks {
+                        report,
+                        blocks: prepared_blocks,
+                    });
+                    true
+                } else {
+                    false
+                };
                 let faults = byzantine_fault_bound(self.committee.len());
                 if reports.len() > faults && view > current && self.decided.is_none() {
                     self.enter(runtime, view, "peer_reports")?;
+                    true
+                } else {
+                    fresh
                 }
             }
-            ViewEnvelope::Proposal(proposal) => self.accept_proposal(runtime, proposal)?,
+            ViewEnvelope::Proposal(proposal) => {
+                let fresh = self.decided.is_none()
+                    && self
+                        .proposal
+                        .as_ref()
+                        .is_none_or(|accepted| accepted.proposal.vote != proposal.vote);
+                self.accept_proposal(runtime, proposal)?;
+                fresh
+            }
             ViewEnvelope::Prepare {
                 vote,
                 voter,
@@ -381,6 +402,9 @@ impl VerifiedViewConsensus {
                 if let Entry::Vacant(entry) = self.prepares.entry(voter) {
                     entry.insert((vote.candidate, signature));
                     trace_view_vote(runtime, &vote, voter, "view_prepare");
+                    true
+                } else {
+                    false
                 }
             }
             ViewEnvelope::Commit {
@@ -391,10 +415,15 @@ impl VerifiedViewConsensus {
                 if let Entry::Vacant(entry) = self.commits.entry(voter) {
                     entry.insert((vote.candidate, signature));
                     trace_view_vote(runtime, &vote, voter, "view_commit");
+                    true
+                } else {
+                    false
                 }
             }
             ViewEnvelope::Decision { proof, blocks } => {
+                let fresh = self.decided.is_none();
                 self.record_decision(runtime, proof, blocks)?;
+                fresh
             }
             ViewEnvelope::Portable { commit, .. } => {
                 let Some(decision) = &self.decided else {
@@ -420,9 +449,10 @@ impl VerifiedViewConsensus {
                     );
                 }
                 self.trace_portable_quorum(runtime, previous, "verified_view_receive");
+                self.portable.len() > previous
             }
-        }
-        Ok(())
+        };
+        Ok(advanced)
     }
 
     pub(super) fn tick(
