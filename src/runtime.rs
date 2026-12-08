@@ -177,6 +177,7 @@ pub struct RuntimeConfig {
     cold_epoch_store: Option<Arc<dyn ColdEpochStore>>,
     background_verified_storage: Option<NonZeroU64>,
     bounded_verified_history: Option<NonZeroUsize>,
+    sealed_cold_epoch_prefix: bool,
     verified_view_log: Option<(PathBuf, std::time::Duration)>,
     confirmed_only_signing: Option<(PathBuf, std::time::Duration, bool)>,
     verified_view_proposal_grace: std::time::Duration,
@@ -211,6 +212,7 @@ impl RuntimeConfig {
             cold_epoch_store: None,
             background_verified_storage: None,
             bounded_verified_history: None,
+            sealed_cold_epoch_prefix: false,
             verified_view_log: None,
             confirmed_only_signing: None,
             verified_view_proposal_grace: std::time::Duration::ZERO,
@@ -327,6 +329,7 @@ impl RuntimeConfig {
             cold_epoch_store: None,
             background_verified_storage: None,
             bounded_verified_history: None,
+            sealed_cold_epoch_prefix: false,
             verified_view_log: None,
             confirmed_only_signing: None,
             verified_view_proposal_grace: std::time::Duration::ZERO,
@@ -400,6 +403,17 @@ impl RuntimeConfig {
     /// per-epoch digest and hash metadata remains resident for the full archive.
     pub fn with_bounded_verified_history(mut self, max_resident_epochs: NonZeroUsize) -> Self {
         self.bounded_verified_history = Some(max_resident_epochs);
+        self
+    }
+
+    /// Reuse this validator's signed digest index for previously verified cold epochs.
+    ///
+    /// Requires bounded verified history, a cold archive and the validator's
+    /// private key. Local records and uncovered epochs are still verified on
+    /// startup. Cold records covered by the index are authenticated on access.
+    /// A missing or unusable index falls back to a complete startup scan.
+    pub fn with_sealed_cold_epoch_prefix(mut self) -> Self {
+        self.sealed_cold_epoch_prefix = true;
         self
     }
 

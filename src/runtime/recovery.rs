@@ -50,11 +50,25 @@ impl NodeRuntime {
         let log = self.inner.verified_epoch_log.as_ref().ok_or_else(|| {
             BlossomError::Io("cold epoch offload requires a durable verified archive".into())
         })?;
-        let plan = log
-            .lock()
-            .map_err(|_| BlossomError::Io("verified epoch log lock poisoned".into()))?
-            .offload_plan(keep_local, limit)?;
-        plan.offload()
+        let (plan, prefix_publication) = {
+            let log = log
+                .lock()
+                .map_err(|_| BlossomError::Io("verified epoch log lock poisoned".into()))?;
+            (
+                log.offload_plan(keep_local, limit)?,
+                log.prefix_publication(),
+            )
+        };
+        let offloaded = plan.offload()?;
+        if let Some(publication) = prefix_publication {
+            let signer = self
+                .inner
+                .signer
+                .as_ref()
+                .ok_or(BlossomError::MissingSecretKey)?;
+            publication.refresh(log, signer)?;
+        }
+        Ok(offloaded)
     }
 
     /// Returns one owned epoch, authenticating an evicted record against its

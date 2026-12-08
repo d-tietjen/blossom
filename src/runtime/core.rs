@@ -998,6 +998,15 @@ impl NodeRuntime {
             ));
         }
         let signer = config.self_node.signer().ok();
+        if config.sealed_cold_epoch_prefix
+            && (config.bounded_verified_history.is_none()
+                || config.cold_epoch_store.is_none()
+                || signer.is_none())
+        {
+            return Err(BlossomError::InvalidConfiguration(
+                "sealing cold epoch prefixes requires bounded verified history, a cold archive, and the validator key".into(),
+            ));
+        }
         config.self_node = config.self_node.public_only();
         let requested_group_id = config.group_id;
         let configured_parameters = ConsensusParameters::new(config.quorum_size);
@@ -1082,9 +1091,14 @@ impl NodeRuntime {
                 &genesis,
                 config.epochchain.take(),
                 config.consensus_node_removal_policy,
-                config.bounded_verified_history,
-                config.cold_epoch_store.take(),
-                size_limits.archive,
+                verified_epochs::VerifiedEpochOpenOptions {
+                    bounded_history: config.bounded_verified_history,
+                    cold_store: config.cold_epoch_store.take(),
+                    max_record_bytes: size_limits.archive,
+                    prefix_validator: config
+                        .sealed_cold_epoch_prefix
+                        .then(|| config.self_node.public_key()),
+                },
             )?;
             if activation.is_none() {
                 reject_background_signer_guard(&path)?;

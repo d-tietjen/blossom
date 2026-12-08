@@ -7,17 +7,60 @@ use super::*;
 use sha2::{Digest, Sha256};
 use verified_view_commit::CertifiedViewEpoch;
 
+mod index;
 mod offload;
+
+use index::VerifiedPrefixIndex;
 pub use offload::{ColdEpochStore, VerifiedEpochArchiveReader};
 
 const RECORD_VERSION: u16 = 1;
 pub(super) const DEFAULT_MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
 
+pub(super) struct VerifiedEpochOpenOptions {
+    pub(super) bounded_history: Option<NonZeroUsize>,
+    pub(super) cold_store: Option<Arc<dyn ColdEpochStore>>,
+    pub(super) max_record_bytes: usize,
+    pub(super) prefix_validator: Option<PubKey>,
+}
+
 pub(super) struct VerifiedEpochLog {
     directory: PathBuf,
     reader: VerifiedEpochArchiveReader,
     records: Vec<RecordDigest>,
+    prefix_index: Option<Arc<EpochPrefixPublication>>,
     _exclusive: File,
+}
+
+pub(super) struct EpochPrefixPublication {
+    index: VerifiedPrefixIndex,
+    covered: Mutex<usize>,
+}
+
+impl EpochPrefixPublication {
+    pub(super) fn refresh(
+        &self,
+        log: &Mutex<VerifiedEpochLog>,
+        signer: &SecretSigner,
+    ) -> Result<()> {
+        // Serialize publishers across snapshots and writes, independently of the
+        // archive lock used to append and serve records.
+        const REFRESH_AFTER_EPOCHS: usize = 512;
+        let mut covered = self.covered.lock().map_err(storage_error)?;
+        let records = {
+            let log = log.lock().map_err(storage_error)?;
+            let count = usize::try_from(log.reader.first_local()).map_err(storage_error)?;
+            if count <= *covered || (*covered != 0 && count - *covered < REFRESH_AFTER_EPOCHS) {
+                return Ok(());
+            }
+            log.records
+                .get(..count)
+                .ok_or_else(|| storage_error("cold prefix exceeds its verified archive"))?
+                .to_vec()
+        };
+        self.index.write(&records, signer)?;
+        *covered = records.len();
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -113,10 +156,14 @@ impl VerifiedEpochLog {
         genesis: &Epoch,
         snapshot: Option<EpochChain>,
         removal_policy: ConsensusNodeRemovalPolicy,
-        bounded_history: Option<NonZeroUsize>,
-        cold_store: Option<Arc<dyn ColdEpochStore>>,
-        max_record_bytes: usize,
+        options: VerifiedEpochOpenOptions,
     ) -> Result<(Self, EpochChain)> {
+        let VerifiedEpochOpenOptions {
+            bounded_history,
+            cold_store,
+            max_record_bytes,
+            prefix_validator,
+        } = options;
         if bounded_history.is_some() && snapshot.is_some() {
             return Err(storage_error(
                 "bounded verified history cannot be seeded from a snapshot",
@@ -133,6 +180,17 @@ impl VerifiedEpochLog {
             .open(directory.join(".lock"))
             .map_err(storage_error)?;
         exclusive.try_lock().map_err(storage_error)?;
+        let index = prefix_validator
+            .zip(cold_store.as_ref())
+            .map(|(validator, store)| {
+                VerifiedPrefixIndex::new(
+                    &directory,
+                    &expected_genesis,
+                    store.namespace(),
+                    removal_policy,
+                    validator,
+                )
+            });
         let reader = VerifiedEpochArchiveReader::open_with_max_record_bytes(
             directory.clone(),
             cold_store,
@@ -179,10 +237,24 @@ impl VerifiedEpochLog {
         } else {
             record_count
         });
-        let mut bounded_tail =
-            bounded_history.map(|limit| VecDeque::with_capacity(limit.get().min(record_count)));
-        let mut records = Vec::with_capacity(record_count);
-        for index in 0..record_count {
+        let (mut records, initial_tail) = match (&index, bounded_history) {
+            (Some(index), Some(limit)) => {
+                load_indexed_prefix(index, &reader, record_count, first_local as usize, limit)
+                    .unwrap_or_default()
+            }
+            _ => (Vec::new(), VecDeque::new()),
+        };
+        let prefix_index = index.map(|index| {
+            Arc::new(EpochPrefixPublication {
+                index,
+                covered: Mutex::new(records.len()),
+            })
+        });
+        let mut bounded_tail = bounded_history.map(|_| initial_tail);
+        records
+            .try_reserve_exact(record_count - records.len())
+            .map_err(storage_error)?;
+        for index in records.len()..record_count {
             let nonce = Nonce::new(index as u64);
             let bytes = reader.read(nonce)?;
             let epoch = decode_record(&bytes, nonce)?;
@@ -224,6 +296,7 @@ impl VerifiedEpochLog {
             directory,
             reader,
             records,
+            prefix_index,
             _exclusive: exclusive,
         };
         if bounded_history.is_some() {
@@ -272,6 +345,10 @@ impl VerifiedEpochLog {
                 epochchain: recovered,
             },
         ))
+    }
+
+    pub(super) fn prefix_publication(&self) -> Option<Arc<EpochPrefixPublication>> {
+        self.prefix_index.clone()
     }
 
     pub(super) fn append_missing(
@@ -507,6 +584,36 @@ impl VerifiedEpochLog {
     }
 }
 
+fn load_indexed_prefix(
+    index: &VerifiedPrefixIndex,
+    reader: &VerifiedEpochArchiveReader,
+    record_count: usize,
+    first_local: usize,
+    resident_limit: NonZeroUsize,
+) -> Result<(Vec<RecordDigest>, VecDeque<Epoch>)> {
+    let records = index.read(record_count, first_local, reader.max_record_bytes())?;
+    // Always authenticate the last covered epoch as the parent for the next
+    // certificate. Also load any covered bodies still inside the resident window.
+    let first_resident = records
+        .len()
+        .saturating_sub(1)
+        .min(record_count.saturating_sub(resident_limit.get()));
+    let mut tail = VecDeque::with_capacity(records.len() - first_resident);
+    for (offset, expected) in records.iter().enumerate().skip(first_resident) {
+        let nonce = Nonce::new(offset as u64);
+        let bytes = reader.read_bounded(nonce, Some(expected.encoded_len))?;
+        verify_record(&bytes, *expected)?;
+        let epoch = decode_record(&bytes, nonce)?;
+        if epoch.hash != expected.epoch_hash {
+            return Err(storage_error(
+                "indexed cold epoch hash does not match its body",
+            ));
+        }
+        tail.push_back(epoch);
+    }
+    Ok((records, tail))
+}
+
 fn create_directory(directory: PathBuf) -> Result<PathBuf> {
     let directory = std::path::absolute(directory).map_err(storage_error)?;
     let mut sync = Vec::new();
@@ -625,6 +732,19 @@ fn storage_error(error: impl std::fmt::Display) -> BlossomError {
 mod tests {
     use super::*;
 
+    fn open_options(
+        bounded_history: Option<NonZeroUsize>,
+        cold_store: Option<Arc<dyn ColdEpochStore>>,
+        max_record_bytes: usize,
+    ) -> VerifiedEpochOpenOptions {
+        VerifiedEpochOpenOptions {
+            bounded_history,
+            cold_store,
+            max_record_bytes,
+            prefix_validator: None,
+        }
+    }
+
     fn prepare_commit(runtime: &NodeRuntime, payload: &[u8]) -> Nonce {
         let target = runtime.next_epoch_target().unwrap();
         let mut block = Block::empty_with_nonce(target.nonce);
@@ -648,6 +768,7 @@ mod tests {
     struct MemoryColdEpochs {
         objects: Mutex<BTreeMap<u64, Vec<u8>>>,
         fail_readback: std::sync::atomic::AtomicBool,
+        reads: AtomicU64,
     }
 
     impl ColdEpochStore for MemoryColdEpochs {
@@ -656,6 +777,7 @@ mod tests {
         }
 
         fn read(&self, nonce: Nonce, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
             if self.fail_readback.load(Ordering::Relaxed) {
                 return Err(std::io::Error::other("injected cold read failure"));
             }
@@ -675,6 +797,130 @@ mod tests {
                 .or_insert_with(|| bytes.to_vec());
             Ok(())
         }
+    }
+
+    #[test]
+    fn sealed_cold_prefix_reuses_digests_and_verifies_the_boundary_and_new_epochs() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("epochs");
+        let identity = NodeIdentity::generate("tcp", "127.0.0.1", 8080);
+        let signer = identity.signer().unwrap();
+        let source = NodeRuntime::new(RuntimeConfig::new(identity));
+        for nonce in 1..=24u64 {
+            commit(&source, &nonce.to_le_bytes());
+        }
+        let chain = source.epochchain();
+        let genesis = &chain.epochchain[0];
+        let policy = ConsensusNodeRemovalPolicy::disabled();
+        let store = Arc::new(MemoryColdEpochs::default());
+        let resident = NonZeroUsize::new(9).unwrap();
+        let limit = NonZeroUsize::new(32).unwrap();
+        let capacity = DEFAULT_MAX_RECORD_BYTES;
+        let reopen = |prefix_validator| {
+            VerifiedEpochLog::open(
+                directory.clone(),
+                genesis,
+                None,
+                policy,
+                VerifiedEpochOpenOptions {
+                    prefix_validator,
+                    ..open_options(Some(resident), Some(store.clone()), capacity)
+                },
+            )
+        };
+        let (log, _) = VerifiedEpochLog::open(
+            directory.clone(),
+            genesis,
+            Some(chain.clone()),
+            policy,
+            open_options(None, Some(store.clone()), capacity),
+        )
+        .unwrap();
+        assert_eq!(
+            log.offload_plan(NonZeroUsize::new(11).unwrap(), limit)
+                .unwrap()
+                .offload()
+                .unwrap(),
+            14
+        );
+        drop(log);
+
+        store.reads.store(0, Ordering::Relaxed);
+        let (log, original) = reopen(Some(signer.public_key())).unwrap();
+        assert_eq!(store.reads.load(Ordering::Relaxed), 14);
+        let publication = log.prefix_publication().unwrap();
+        publication.refresh(&Mutex::new(log), &signer).unwrap();
+
+        store.reads.store(0, Ordering::Relaxed);
+        let (log, restored) = reopen(Some(signer.public_key())).unwrap();
+        assert_eq!(store.reads.load(Ordering::Relaxed), 1);
+        assert!(
+            restored
+                .epochchain
+                .iter()
+                .map(|epoch| epoch.hash)
+                .eq(original.epochchain.iter().map(|epoch| epoch.hash))
+        );
+        assert_eq!(restored.epochchain.len(), resident.get());
+
+        assert_eq!(
+            log.offload_plan(resident, limit)
+                .unwrap()
+                .offload()
+                .unwrap(),
+            2
+        );
+        drop(log);
+        store.reads.store(0, Ordering::Relaxed);
+        let (log, _) = reopen(Some(signer.public_key())).unwrap();
+        assert_eq!(store.reads.load(Ordering::Relaxed), 3);
+        assert_eq!(log.tip(), chain.epochchain.last().map(|epoch| epoch.hash));
+
+        // A covered historical body is checked on access.
+        {
+            let mut objects = store.objects.lock().unwrap();
+            objects.get_mut(&0).unwrap()[0] ^= 1;
+        }
+        assert!(
+            log.detached_range(0, 1, usize::MAX)
+                .unwrap()
+                .read()
+                .is_err()
+        );
+        store.objects.lock().unwrap().get_mut(&0).unwrap()[0] ^= 1;
+        drop(log);
+
+        // Corruption at the covered parent fails the complete fallback scan too.
+        store.objects.lock().unwrap().get_mut(&13).unwrap()[0] ^= 1;
+        assert!(reopen(Some(signer.public_key())).is_err());
+        store.objects.lock().unwrap().get_mut(&13).unwrap()[0] ^= 1;
+
+        let latest = chain.epochchain.last().unwrap();
+        let path = record_path(&directory, latest.body.nonce);
+        let original_record = fs::read(&path).unwrap();
+        let mut uncertified = latest.clone();
+        uncertified.signatures.clear();
+        fs::write(
+            &path,
+            borsh::to_vec(&(RECORD_VERSION, uncertified)).unwrap(),
+        )
+        .unwrap();
+        assert!(reopen(Some(signer.public_key())).is_err());
+        fs::write(&path, original_record).unwrap();
+
+        // A wrong validator or a corrupted seal is never a trust anchor.
+        let other = NodeIdentity::generate("tcp", "127.0.0.1", 8081);
+        store.reads.store(0, Ordering::Relaxed);
+        drop(reopen(Some(other.public_key())).unwrap());
+        assert_eq!(store.reads.load(Ordering::Relaxed), 16);
+        let path = directory.join(index::INDEX_FILE);
+        let mut seal = fs::read(&path).unwrap();
+        *seal.last_mut().unwrap() ^= 1;
+        fs::write(path, seal).unwrap();
+        store.reads.store(0, Ordering::Relaxed);
+        drop(reopen(Some(signer.public_key())).unwrap());
+        assert_eq!(store.reads.load(Ordering::Relaxed), 16);
+        println!("cold GETs full=14 warm=1 stale_prefix=3 invalid_seal_fallback=16");
     }
 
     #[test]
@@ -700,9 +946,7 @@ mod tests {
             genesis,
             Some(chain.clone()),
             policy,
-            None,
-            Some(store.clone()),
-            capacity,
+            open_options(None, Some(store.clone()), capacity),
         )
         .unwrap();
         let epoch = archive
@@ -744,9 +988,7 @@ mod tests {
             genesis,
             None,
             policy,
-            Some(keep),
-            Some(store),
-            capacity,
+            open_options(Some(keep), Some(store), capacity),
         )
         .unwrap();
         assert_eq!(recovered.epochchain.len(), 1);
@@ -782,9 +1024,7 @@ mod tests {
             genesis,
             Some(chain.clone()),
             policy,
-            None,
-            Some(store.clone()),
-            DEFAULT_MAX_RECORD_BYTES,
+            open_options(None, Some(store.clone()), DEFAULT_MAX_RECORD_BYTES),
         )
         .unwrap();
         let keep = NonZeroUsize::new(2).unwrap();
@@ -817,9 +1057,7 @@ mod tests {
                 genesis,
                 None,
                 policy,
-                None,
-                None,
-                DEFAULT_MAX_RECORD_BYTES
+                open_options(None, None, DEFAULT_MAX_RECORD_BYTES),
             )
             .is_err()
         );
@@ -829,9 +1067,7 @@ mod tests {
             genesis,
             None,
             policy,
-            Some(keep),
-            Some(store.clone()),
-            DEFAULT_MAX_RECORD_BYTES,
+            open_options(Some(keep), Some(store.clone()), DEFAULT_MAX_RECORD_BYTES),
         )
         .unwrap();
         assert!(
