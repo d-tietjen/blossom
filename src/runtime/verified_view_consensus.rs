@@ -1577,6 +1577,213 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn eight_of_twelve_far_view_join_uses_real_prefill_and_final_certificate() {
+        let directory = tempfile::tempdir().unwrap();
+        let identities: Vec<_> = (8600..8612)
+            .map(|port| NodeIdentity::generate("tcp", "127.0.0.1", port))
+            .collect();
+        let genesis = genesis_epoch(identities.iter().cloned());
+        let configure = |identity: NodeIdentity, index: usize| {
+            let path = directory.path().join(format!("validator-{index}"));
+            std::fs::create_dir(&path).unwrap();
+            let mut config = RuntimeConfig::new(identity)
+                .with_verified_epoch_log_path(path.join("epochs"))
+                .with_confirmed_only_signing(path.join("activation"), Duration::from_secs(2), true)
+                .with_background_verified_storage(std::num::NonZeroU64::new(8).unwrap());
+            config.genesis = Some(genesis.clone());
+            config
+        };
+        let first = NodeRuntime::try_new(configure(identities[0].clone(), 0)).unwrap();
+        let (target, committee) = first.verified_view_context().unwrap();
+        assert_eq!(view_quorum_size(committee.len()), 8);
+        let proposer = view_proposer(&target, 113, &committee).unwrap();
+        let mut active = identities[..8].to_vec();
+        if !active
+            .iter()
+            .any(|identity| identity.public_key() == proposer)
+        {
+            active[7] = identities
+                .iter()
+                .find(|identity| identity.public_key() == proposer)
+                .unwrap()
+                .clone();
+        }
+        let runtimes: Vec<_> = active
+            .iter()
+            .enumerate()
+            .map(|(index, identity)| {
+                if index == 0 {
+                    first.clone()
+                } else {
+                    NodeRuntime::try_new(configure(identity.clone(), index)).unwrap()
+                }
+            })
+            .collect();
+
+        // Each live writer submits one actual signed block, and the normal
+        // prefill producer seals the matching signed round-zero dispatch.
+        for (index, (runtime, identity)) in runtimes.iter().zip(&active).enumerate() {
+            let mut block = Block::empty_with_nonce(target.nonce);
+            block.body.last_epoch = target.last_epoch;
+            block.body.txs.push(crate::Transaction::new(
+                format!("eight-live-writers-{index}").into_bytes(),
+            ));
+            block.sign_with(&identity.signer().unwrap());
+            runtime.submit_block(block).unwrap();
+        }
+        let mut prefills = Vec::new();
+        for runtime in &runtimes {
+            prefills.push(
+                runtime
+                    .try_broadcast_prefill_dispatch()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .dispatch,
+            );
+        }
+        for (sender, dispatch) in prefills.iter().enumerate() {
+            for (recipient, runtime) in runtimes.iter().enumerate() {
+                if sender != recipient
+                    && runtime
+                        .is_prefill_recipient_for_sender(&dispatch.header.sender)
+                        .unwrap()
+                {
+                    runtime.receive_prefill_dispatch(dispatch.clone()).unwrap();
+                }
+            }
+        }
+        for runtime in &runtimes {
+            runtime
+                .inner
+                .prefill_dispatch_retry
+                .write()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .started_at = Instant::now() - Duration::from_millis(251);
+            assert!(runtime.try_activate_prefill_round().unwrap());
+            assert_eq!(runtime.current_consensus_round().unwrap(), 1);
+        }
+        let dispatches: Vec<_> = runtimes
+            .iter()
+            .map(|runtime| runtime.dispatch_local_block(1).unwrap())
+            .collect();
+        for (sender, dispatch) in dispatches.iter().enumerate() {
+            for (recipient, runtime) in runtimes.iter().enumerate() {
+                if sender == recipient {
+                    continue;
+                }
+                let peers = {
+                    let mut state = runtime.inner.state.write().unwrap();
+                    state
+                        .get_mut_consensus(&target.last_epoch, target.nonce)
+                        .peers(1)
+                };
+                if peers.contains(&dispatch.header.sender) {
+                    runtime
+                        .receive_message(Msg::Dispatch(dispatch.clone()))
+                        .unwrap();
+                }
+            }
+        }
+        for runtime in &runtimes {
+            assert_eq!(runtime.verified_view_blocks(&target).unwrap().len(), 8);
+        }
+
+        let mut views: Vec<_> = runtimes
+            .iter()
+            .zip(&active)
+            .enumerate()
+            .map(|(index, (runtime, identity))| {
+                let log = VerifiedViewLog::in_memory(
+                    &target,
+                    &committee,
+                    &identity.signer().unwrap(),
+                    crate::wire::DEFAULT_MAX_FRAME_SIZE,
+                )
+                .unwrap();
+                let mut view = VerifiedViewConsensus::new(
+                    target.clone(),
+                    committee.clone(),
+                    log,
+                    Duration::from_secs(2),
+                    Duration::ZERO,
+                );
+                view.enter(
+                    runtime,
+                    if index == 7 { 104 } else { 113 },
+                    "phase_deadline",
+                )
+                .unwrap();
+                view
+            })
+            .collect();
+        let high_reports: Vec<_> = (0..7)
+            .map(|index| views[index].tick(&runtimes[index], &target).unwrap())
+            .collect();
+        for (sender, messages) in high_reports.iter().enumerate() {
+            for message in messages {
+                for (recipient, view) in views.iter_mut().enumerate() {
+                    if recipient != sender {
+                        view.receive(&runtimes[recipient], message.clone()).unwrap();
+                    }
+                }
+            }
+        }
+        assert_eq!(views[7].log.current_view().unwrap(), 113);
+        let laggard_report = views[7].tick(&runtimes[7], &target).unwrap();
+        for message in laggard_report {
+            for (recipient, view) in views.iter_mut().enumerate().take(7) {
+                view.receive(&runtimes[recipient], message.clone()).unwrap();
+            }
+        }
+        // Hints are deliberately not certificate evidence. The seven peers
+        // retransmit their same-view reports so the laggard can collect q=8.
+        for sender in 0..7 {
+            for message in views[sender].tick(&runtimes[sender], &target).unwrap() {
+                views[7].receive(&runtimes[7], message).unwrap();
+            }
+        }
+        assert!(views.iter().all(|view| view.reports[&113].len() == 8));
+
+        let mut certified = false;
+        for _ in 0..8 {
+            let outgoing: Vec<_> = views
+                .iter_mut()
+                .zip(&runtimes)
+                .map(|(view, runtime)| view.tick(runtime, &target).unwrap())
+                .collect();
+            for (sender, messages) in outgoing.iter().enumerate() {
+                for message in messages {
+                    for (recipient, view) in views.iter_mut().enumerate() {
+                        if recipient != sender
+                            && runtimes[recipient].next_epoch_target().unwrap() == target
+                        {
+                            view.receive(&runtimes[recipient], message.clone()).unwrap();
+                        }
+                    }
+                }
+            }
+            certified = runtimes.iter().all(|runtime| {
+                runtime.epochchain().epochchain.last().unwrap().body.nonce == target.nonce
+            });
+            if certified {
+                break;
+            }
+        }
+        assert!(
+            certified,
+            "all eight portable shares must install the same final epoch"
+        );
+        let hashes: BTreeSet<_> = runtimes
+            .iter()
+            .map(|runtime| runtime.epochchain().epochchain.last().unwrap().hash)
+            .collect();
+        assert_eq!(hashes.len(), 1);
+    }
+
     #[test]
     fn proposal_grace_waits_only_for_a_fresh_partial_writer_quorum() {
         let keys: Vec<_> = (0..6).map(|_| crate::Keypair::generate()).collect();
