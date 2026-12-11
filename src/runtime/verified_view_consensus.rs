@@ -301,6 +301,7 @@ pub(super) struct VerifiedViewConsensus {
     partial_writers_since: Option<Instant>,
     proposal: Option<ValidatedViewProposal>,
     reports: BTreeMap<u64, BTreeMap<PubKey, ReportWithBlocks>>,
+    ahead_report_views: BTreeMap<PubKey, u64>,
     prepares: Votes,
     commits: Votes,
     portable: BTreeMap<PubKey, Signature>,
@@ -325,6 +326,7 @@ impl VerifiedViewConsensus {
             partial_writers_since: None,
             proposal: None,
             reports: BTreeMap::new(),
+            ahead_report_views: BTreeMap::new(),
             prepares: BTreeMap::new(),
             commits: BTreeMap::new(),
             portable: BTreeMap::new(),
@@ -342,6 +344,33 @@ impl VerifiedViewConsensus {
         let current = self.log.current_view()?;
         if envelope.epoch() != &self.target {
             return Err(BlossomError::InvalidEpochNonce);
+        }
+        if let ViewEnvelope::ViewChange { view, reporter, .. } = &envelope
+            && *view > current.saturating_add(1)
+        {
+            if self.decided.is_some()
+                || self
+                    .ahead_report_views
+                    .get(reporter)
+                    .is_some_and(|previous| previous >= view)
+            {
+                return Ok(false);
+            }
+            envelope.verify(&self.target, &self.committee)?;
+            // Use authenticated reports only to catch the local timer up.
+            // Retain one view number per signer, without retaining prepared
+            // blocks or counting these hints toward a proposal certificate.
+            let reports = 1 + self
+                .ahead_report_views
+                .values()
+                .filter(|known| *known == view)
+                .count();
+            if reports > byzantine_fault_bound(self.committee.len()) {
+                self.enter(runtime, *view, "peer_reports")?;
+                return Ok(true);
+            }
+            self.ahead_report_views.insert(*reporter, *view);
+            return Ok(false);
         }
         match &envelope {
             ViewEnvelope::Decision { .. } | ViewEnvelope::Portable { .. } => {}
@@ -593,6 +622,7 @@ impl VerifiedViewConsensus {
             self.committee = committee;
             self.clear_votes();
             self.reports.clear();
+            self.ahead_report_views.clear();
             self.portable.clear();
             self.decided = None;
             self.deadline = Instant::now() + self.timeout;
@@ -647,6 +677,8 @@ impl VerifiedViewConsensus {
         self.clear_votes();
         self.reports
             .retain(|reported_view, _| *reported_view >= view);
+        self.ahead_report_views
+            .retain(|_, reported_view| *reported_view > view);
         self.deadline = phase_deadline(self.timeout, view);
         runtime
             .inner
@@ -1440,6 +1472,112 @@ mod tests {
     }
 
     #[test]
+    fn far_view_join_counts_distinct_authenticated_reports_for_one_view() {
+        let writers: Vec<_> = (8000..8012)
+            .map(|port| NodeIdentity::generate("tcp", "127.0.0.1", port))
+            .collect();
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = RuntimeConfig::new(writers[0].clone())
+            .with_verified_epoch_log_path(directory.path().join("epochs"))
+            .with_confirmed_only_signing(
+                directory.path().join("activation"),
+                Duration::from_secs(2),
+                true,
+            );
+        config.genesis = Some(genesis_epoch(writers.iter().cloned()));
+        let runtime = NodeRuntime::try_new(config).unwrap();
+        let (target, committee) = runtime.verified_view_context().unwrap();
+        let signer = writers[0].signer().unwrap();
+        let log = VerifiedViewLog::in_memory(
+            &target,
+            &committee,
+            &signer,
+            crate::wire::DEFAULT_MAX_FRAME_SIZE,
+        )
+        .unwrap();
+        let mut consensus = VerifiedViewConsensus::new(
+            target.clone(),
+            committee,
+            log,
+            Duration::from_secs(2),
+            Duration::ZERO,
+        );
+        let envelope = |writer: &NodeIdentity, view, signed_target: &EpochTarget| {
+            let reporter = writer.signer().unwrap();
+            ViewEnvelope::ViewChange {
+                epoch: target.clone(),
+                view,
+                reporter: reporter.public_key(),
+                report: ViewChangeReport::sign(signed_target, view, None, &reporter),
+                prepared_blocks: None,
+            }
+        };
+        let skipped_view = 9;
+        let mut wrong_target = target.clone();
+        wrong_target.last_epoch = HashType::hash(b"different parent");
+        assert!(
+            consensus
+                .receive(&runtime, envelope(&writers[4], skipped_view, &wrong_target))
+                .is_err()
+        );
+        let outsider = NodeIdentity::generate("tcp", "127.0.0.1", 8020);
+        assert!(
+            consensus
+                .receive(&runtime, envelope(&outsider, skipped_view, &target))
+                .is_err()
+        );
+        for view in 2..=skipped_view {
+            assert!(
+                !consensus
+                    .receive(&runtime, envelope(&writers[1], view, &target))
+                    .unwrap()
+            );
+        }
+        assert_eq!(consensus.ahead_report_views.len(), 1);
+        for writer in &writers[2..4] {
+            assert!(
+                !consensus
+                    .receive(&runtime, envelope(writer, skipped_view, &target))
+                    .unwrap()
+            );
+        }
+        assert!(
+            !consensus
+                .receive(&runtime, envelope(&writers[5], skipped_view + 1, &target))
+                .unwrap()
+        );
+        assert_eq!(consensus.log.current_view().unwrap(), 0);
+        assert!(
+            consensus
+                .receive(&runtime, envelope(&writers[4], skipped_view, &target))
+                .unwrap()
+        );
+        assert_eq!(consensus.log.current_view().unwrap(), skipped_view);
+        assert_eq!(consensus.ahead_report_views.len(), 1);
+        assert!(consensus.reports.get(&skipped_view).is_none());
+        assert!(
+            consensus
+                .propose(&runtime, skipped_view, &signer)
+                .unwrap()
+                .is_none()
+        );
+        for writer in &writers[1..=4] {
+            assert!(
+                consensus
+                    .receive(&runtime, envelope(writer, skipped_view, &target))
+                    .unwrap()
+            );
+        }
+        assert_eq!(consensus.reports[&skipped_view].len(), 4);
+        assert!(
+            consensus
+                .propose(&runtime, skipped_view, &signer)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn proposal_grace_waits_only_for_a_fresh_partial_writer_quorum() {
         let keys: Vec<_> = (0..6).map(|_| crate::Keypair::generate()).collect();
         let committee = keys.iter().map(|key| key.public).collect();
@@ -1600,6 +1738,44 @@ mod tests {
         recovered.tick(&runtime, &vote.epoch).unwrap();
         assert_eq!(recovered.log.current_view().unwrap(), 1);
         assert!(recovered.deadline >= change_started + timeout * 2);
+        let skipped_view = 9;
+        for (writer, expected_view) in writers[1..3].iter().zip([1, skipped_view]) {
+            let reporter = writer.signer().unwrap();
+            recovered
+                .receive(
+                    &runtime,
+                    ViewEnvelope::ViewChange {
+                        epoch: vote.epoch.clone(),
+                        view: skipped_view,
+                        reporter: reporter.public_key(),
+                        report: ViewChangeReport::sign(&vote.epoch, skipped_view, None, &reporter),
+                        prepared_blocks: None,
+                    },
+                )
+                .unwrap();
+            assert_eq!(recovered.log.current_view().unwrap(), expected_view);
+        }
+        assert_eq!(
+            recovered
+                .log
+                .highest_prepared_proposal()
+                .unwrap()
+                .unwrap()
+                .vote,
+            vote
+        );
+        assert_eq!(
+            recovered
+                .log
+                .local_report()
+                .unwrap()
+                .unwrap()
+                .prepared
+                .as_ref()
+                .unwrap()
+                .vote,
+            vote
+        );
     }
 
     #[test]
