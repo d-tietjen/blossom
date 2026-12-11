@@ -18,7 +18,9 @@ use crate::error::{BlossomError, Result};
 use crate::group::ConsensusGroupId;
 use crate::hash::HashType;
 use crate::messages::Msg;
-use crate::overlay::{BroadcastReceipt, BroadcastReport, broadcast_wire_request_pooled_traced};
+use crate::overlay::{
+    BroadcastReceipt, BroadcastReport, PooledFanoutFrame, broadcast_wire_request_pooled_traced,
+};
 use crate::runtime::{EpochTarget, MultiGroupRuntime, NodeRuntime};
 use crate::service_client::TcpServiceClient;
 use crate::telemetry::{EpochTraceStage, PeerIoSpan, PeerIoTrace};
@@ -79,6 +81,99 @@ pub struct TcpNode {
     driver_notify: Arc<Notify>,
     verified_dispatch_grace: Option<Arc<VerifiedDispatchGrace>>,
     verified_decision_delivery: Arc<Mutex<Option<VerifiedDecisionDelivery>>>,
+    verified_fanout: Option<Arc<VerifiedFanout>>,
+}
+
+#[derive(Default)]
+struct VerifiedFanout {
+    announcement: FanoutLane,
+    prefill: FanoutLane,
+    dispatch: FanoutLane,
+    views: FanoutLane,
+}
+
+#[derive(PartialEq, Eq)]
+struct FanoutTarget {
+    epoch: EpochTarget,
+    view: u64,
+    stage: u8,
+}
+
+impl FanoutTarget {
+    fn at_stage(epoch: &EpochTarget, stage: u8) -> Self {
+        Self {
+            epoch: epoch.clone(),
+            view: 0,
+            stage,
+        }
+    }
+
+    fn for_views(epoch: &EpochTarget, requests: &[WireRequest]) -> Self {
+        let mut target = Self::at_stage(epoch, 0);
+        for request in requests {
+            if let WireRequest::VerifiedViews(envelopes) = request {
+                for envelope in envelopes {
+                    target.view = target.view.max(envelope.view());
+                    target.stage |= match envelope {
+                        ViewEnvelope::ViewChange { .. } => 1,
+                        ViewEnvelope::Proposal(_) => 2,
+                        ViewEnvelope::Prepare { .. } => 4,
+                        ViewEnvelope::Commit { .. } => 8,
+                        ViewEnvelope::Decision { .. } => 16,
+                        ViewEnvelope::Portable { .. } => 32,
+                    };
+                }
+            }
+        }
+        target
+    }
+}
+
+/// A single bounded send slot. A newer message cancels a superseded send, and
+/// the next send takes ownership only when the previous task has released it.
+#[derive(Default)]
+struct FanoutLane(Mutex<Option<(FanoutTarget, tokio::task::JoinHandle<()>)>>);
+
+impl FanoutLane {
+    fn start<F>(
+        &self,
+        target: FanoutTarget,
+        prepare: impl FnOnce() -> Result<Option<F>>,
+    ) -> Result<bool>
+    where
+        F: Future<Output = Result<()>> + Send + 'static,
+    {
+        let mut lane = self.0.lock().expect("verified fanout lane lock poisoned");
+        if let Some((active, task)) = lane.as_ref() {
+            if active != &target {
+                task.abort();
+            }
+            if !task.is_finished() {
+                return Ok(false);
+            }
+            *lane = None;
+        }
+        let Some(send) = prepare()? else {
+            return Ok(false);
+        };
+        *lane = Some((
+            target,
+            tokio::spawn(async move {
+                if let Err(error) = send.await {
+                    log::warn!("verified consensus transport failed: {error}");
+                }
+            }),
+        ));
+        Ok(true)
+    }
+}
+
+impl Drop for FanoutLane {
+    fn drop(&mut self) {
+        if let Ok(Some((_, task))) = self.0.get_mut() {
+            task.abort();
+        }
+    }
 }
 
 struct VerifiedDecisionDelivery {
@@ -86,10 +181,11 @@ struct VerifiedDecisionDelivery {
     acknowledged: BTreeMap<crate::crypto::PubKey, Service>,
 }
 
-#[derive(Default)]
-struct VerifiedViewReceipts {
-    acknowledged: Vec<Service>,
-    rejected: Vec<Service>,
+#[derive(PartialEq, Eq)]
+enum ViewDelivery {
+    Acknowledged,
+    Rejected,
+    Unavailable,
 }
 
 struct VerifiedDispatchGrace {
@@ -196,6 +292,7 @@ impl TcpNode {
             driver_notify: Arc::new(Notify::new()),
             verified_dispatch_grace: None,
             verified_decision_delivery: Default::default(),
+            verified_fanout: None,
         }
     }
 
@@ -208,6 +305,7 @@ impl TcpNode {
             driver_notify: Arc::new(Notify::new()),
             verified_dispatch_grace: None,
             verified_decision_delivery: Default::default(),
+            verified_fanout: None,
         }
     }
 
@@ -220,6 +318,7 @@ impl TcpNode {
             driver_notify: Arc::new(Notify::new()),
             verified_dispatch_grace: None,
             verified_decision_delivery: Default::default(),
+            verified_fanout: None,
         }
     }
 
@@ -235,6 +334,7 @@ impl TcpNode {
             driver_notify: Arc::new(Notify::new()),
             verified_dispatch_grace: None,
             verified_decision_delivery: Default::default(),
+            verified_fanout: None,
         }
     }
 
@@ -247,6 +347,19 @@ impl TcpNode {
             waiting: Mutex::new(None),
         }));
         self
+    }
+
+    /// Drive verified views while the bounded transport sends are in flight.
+    pub fn with_concurrent_verified_fanout(mut self) -> Self {
+        self.verified_fanout = Some(Arc::new(VerifiedFanout::default()));
+        self
+    }
+
+    fn fanout_sender(&self) -> Self {
+        let mut sender = self.clone();
+        // The task must not own the slot that owns its cancellation handle.
+        sender.verified_fanout = None;
+        sender
     }
 
     pub fn metrics(&self) -> Option<TcpNodeMetricsSnapshot> {
@@ -431,6 +544,10 @@ impl TcpNode {
         if self.runtime.next_epoch_target()? != *drive_target {
             return Ok(tick);
         }
+        let fanout = self
+            .verified_fanout
+            .as_ref()
+            .filter(|_| self.runtime.uses_verified_views());
         let catch_up_peers = self.runtime.epoch_started_catch_up_services()?;
         if !catch_up_peers.is_empty() {
             tick.catch_up_updates = self
@@ -440,44 +557,65 @@ impl TcpNode {
                 return Ok(tick);
             }
         }
-        if !self.runtime.trust_mode().is_trusted()
-            && let Some(epoch_started) = self.runtime.try_produce_epoch_started()?
-        {
-            let report = self.broadcast_epoch_started(epoch_started.clone()).await?;
-            self.runtime.complete_epoch_started_broadcast(
-                &epoch_started,
-                report
-                    .receipts
-                    .iter()
-                    .filter(|receipt| receipt.accepted())
-                    .map(|receipt| receipt.target),
-            );
-            self.runtime.record_epoch_started_broadcast_failures(
-                &epoch_started,
-                report.receipts.iter().filter_map(epoch_started_failure),
-            );
-            tick.epoch_started_broadcasts += 1;
+        if !self.runtime.trust_mode().is_trusted() {
+            if let Some(fanout) = fanout {
+                let queued =
+                    fanout
+                        .announcement
+                        .start(FanoutTarget::at_stage(drive_target, 0), || {
+                            let message = self.runtime.try_produce_epoch_started()?;
+                            let sender = self.fanout_sender();
+                            Ok(message.map(|message| async move {
+                                sender.send_epoch_started(message).await
+                            }))
+                        })?;
+                tick.epoch_started_broadcasts += usize::from(queued);
+            } else if let Some(epoch_started) = self.runtime.try_produce_epoch_started()? {
+                self.send_epoch_started(epoch_started).await?;
+                tick.epoch_started_broadcasts += 1;
+            }
         }
         if !self.runtime.can_sign_epoch_target(drive_target)? {
             return Ok(tick);
         }
         let drive_prefill = config.drive_prefill
             || (!self.runtime.trust_mode().is_trusted() && config.max_round > 0);
-        if drive_prefill
-            && config.max_round > 0
-            && self
+        if drive_prefill && config.max_round > 0 {
+            if let Some(fanout) = fanout {
+                let queued =
+                    fanout
+                        .prefill
+                        .start(FanoutTarget::at_stage(drive_target, 0), || {
+                            if self.runtime.prefill_dispatch_complete(drive_target) {
+                                return Ok(None);
+                            }
+                            let runtime = self.runtime.clone();
+                            let target = drive_target.clone();
+                            Ok(Some(async move {
+                                runtime
+                                    .try_broadcast_prefill_dispatch_for_target(&target)
+                                    .await?;
+                                Ok(())
+                            }))
+                        })?;
+                tick.prefill_broadcasts += usize::from(queued);
+            } else if self
                 .runtime
                 .try_broadcast_prefill_dispatch_for_target(drive_target)
                 .await?
                 .is_some()
-        {
-            tick.prefill_broadcasts += 1;
+            {
+                tick.prefill_broadcasts += 1;
+            }
         }
 
         if self.runtime.next_epoch_target()? != *drive_target {
             return Ok(tick);
         }
-        if drive_prefill && config.max_round > 0 && !self.runtime.try_activate_prefill_round()? {
+        if drive_prefill
+            && config.max_round > 0
+            && !self.runtime.activate_prefill_round(fanout.is_some())?
+        {
             return Ok(tick);
         }
         if self.runtime.next_epoch_target()? != *drive_target {
@@ -508,23 +646,50 @@ impl TcpNode {
         for message in self.runtime.drain_buffered_current_round_messages()? {
             self.runtime.receive_message(message)?;
         }
-        if config.drive_dispatch
-            && let Some(dispatch) = self
+        if config.drive_dispatch {
+            if let Some(fanout) = fanout {
+                let queued =
+                    fanout
+                        .dispatch
+                        .start(FanoutTarget::at_stage(drive_target, round), || {
+                            let dispatch = self
+                                .runtime
+                                .try_produce_dispatch_for_target(round, Some(drive_target))?;
+                            let sender = self.fanout_sender();
+                            let target = drive_target.clone();
+                            Ok(dispatch.map(|dispatch| async move {
+                                let blocks_hash = dispatch.body.blocks_hash;
+                                let report = sender
+                                    .broadcast_round_message(round, Msg::Dispatch(dispatch))
+                                    .await?;
+                                if report.failed() != 0 {
+                                    sender.runtime.schedule_dispatch_retry_for_target(
+                                        &target,
+                                        round,
+                                        blocks_hash,
+                                    )?;
+                                }
+                                Ok(())
+                            }))
+                        })?;
+                tick.dispatch_broadcasts += usize::from(queued);
+            } else if let Some(dispatch) = self
                 .runtime
                 .try_produce_dispatch_for_target(round, Some(drive_target))?
-        {
-            let blocks_hash = dispatch.body.blocks_hash;
-            let report = self
-                .broadcast_round_message(round, Msg::Dispatch(dispatch))
-                .await?;
-            if report.failed() != 0 {
-                self.runtime.schedule_dispatch_retry(round, blocks_hash)?;
-                if grace.is_none() && !self.runtime.uses_verified_views() {
-                    tick.dispatch_broadcasts += 1;
-                    return Ok(tick);
+            {
+                let blocks_hash = dispatch.body.blocks_hash;
+                let report = self
+                    .broadcast_round_message(round, Msg::Dispatch(dispatch))
+                    .await?;
+                if report.failed() != 0 {
+                    self.runtime.schedule_dispatch_retry(round, blocks_hash)?;
+                    if grace.is_none() && !self.runtime.uses_verified_views() {
+                        tick.dispatch_broadcasts += 1;
+                        return Ok(tick);
+                    }
                 }
+                tick.dispatch_broadcasts += 1;
             }
-            tick.dispatch_broadcasts += 1;
         }
         if self.runtime.next_epoch_target()? != *drive_target {
             return Ok(tick);
@@ -534,7 +699,17 @@ impl TcpNode {
             // needs every eligible signer in the epoch certificate roster.
             let targets = self.runtime.verified_view_services(drive_target)?;
             let requests = self.runtime.tick_verified_views_for_target(drive_target)?;
-            self.broadcast_verified_views(targets, requests).await?;
+            if let Some(fanout) = fanout {
+                let send_target = FanoutTarget::for_views(drive_target, &requests);
+                fanout.views.start(send_target, || {
+                    let sender = self.fanout_sender();
+                    Ok((!requests.is_empty()).then_some(async move {
+                        sender.broadcast_verified_views(targets, requests).await
+                    }))
+                })?;
+            } else {
+                self.broadcast_verified_views(targets, requests).await?;
+            }
             return Ok(tick);
         }
         if self.runtime.trust_mode().is_trusted()
@@ -900,6 +1075,23 @@ impl TcpNode {
             .await
     }
 
+    async fn send_epoch_started(&self, message: crate::EpochStarted) -> Result<()> {
+        let report = self.broadcast_epoch_started(message.clone()).await?;
+        self.runtime.complete_epoch_started_broadcast(
+            &message,
+            report
+                .receipts
+                .iter()
+                .filter(|receipt| receipt.accepted())
+                .map(|receipt| receipt.target),
+        );
+        self.runtime.record_epoch_started_broadcast_failures(
+            &message,
+            report.receipts.iter().filter_map(epoch_started_failure),
+        );
+        Ok(())
+    }
+
     async fn broadcast_message_to(
         &self,
         targets: Vec<Service>,
@@ -943,8 +1135,19 @@ impl TcpNode {
             }
         };
         let Some((key, compact, portable)) = retry else {
-            for request in requests {
-                self.broadcast_request_to(targets.clone(), request).await?;
+            if requests.len() <= 1 {
+                if let Some(request) = requests.into_iter().next() {
+                    self.broadcast_request_to(targets, request).await?;
+                }
+            } else {
+                let telemetry = self.runtime.telemetry();
+                let frames = self.encode_view_frames(&requests, &telemetry)?;
+                futures_util::future::join_all(
+                    targets
+                        .into_iter()
+                        .map(|service| self.send_view_frames(service, &frames, &telemetry, false)),
+                )
+                .await;
             }
             return Ok(());
         };
@@ -971,7 +1174,7 @@ impl TcpNode {
 
         // A Decision acknowledgement means the receiver sealed that decision
         // before replying. If it rejects a later portable retry, send both again.
-        let (decision_acks, portable_receipts) = if full_targets.is_empty()
+        let (decision_acks, portable_acks) = if full_targets.is_empty()
             && !portable_targets.is_empty()
             && self.runtime.next_epoch_target()? == key.0
         {
@@ -1003,7 +1206,7 @@ impl TcpNode {
         if let Some(delivery) = delivery.as_mut().filter(|delivery| delivery.key == key) {
             delivery.acknowledged = decision_acks
                 .into_iter()
-                .chain(portable_receipts.acknowledged)
+                .chain(portable_acks)
                 .map(|service| (service.public_key, service))
                 .collect();
         }
@@ -1015,7 +1218,7 @@ impl TcpNode {
         (target, candidate): &(EpochTarget, HashType),
         peers: Vec<Service>,
         portable: ViewEnvelope,
-    ) -> Result<Option<VerifiedViewReceipts>> {
+    ) -> Result<Option<Vec<Service>>> {
         let mut quorum = self.runtime.subscribe_verified_portable_quorum()?;
         let mut head = self.runtime.subscribe_epoch_commits();
         let resend = self
@@ -1067,51 +1270,99 @@ impl TcpNode {
                 WireRequest::VerifiedViews(vec![portable]),
             ]
         };
-        let VerifiedViewReceipts {
-            mut acknowledged,
-            rejected,
-        } = self
-            .broadcast_verified_view_frames(targets, compact)
-            .await?;
-        // A peer can have the proof context but lack the candidate. Send the
-        // original frames only after a remote rejection. Transport failures
-        // stay unacknowledged for the next tick.
-        let fallback = self.broadcast_verified_view_frames(rejected, full).await?;
-        acknowledged.extend(fallback.acknowledged);
-        Ok(acknowledged)
+        let telemetry = self.runtime.telemetry();
+        let compact = self.encode_view_frames(&compact, &telemetry)?;
+        let full_frames = OnceLock::new();
+        let receipts = futures_util::future::try_join_all(targets.into_iter().map(|service| {
+            let (compact, full, full_frames, telemetry) =
+                (&compact, &full, &full_frames, &telemetry);
+            async move {
+                let mut delivery = self
+                    .send_view_frames(service.clone(), compact, telemetry, true)
+                    .await;
+                // Only the peer that lacks the candidate needs the original frames.
+                // Its fallback begins without waiting for any other peer.
+                if delivery == ViewDelivery::Rejected {
+                    let frames = full_frames
+                        .get_or_init(|| self.encode_view_frames(full, telemetry))
+                        .as_ref()
+                        .map_err(Clone::clone)?;
+                    delivery = self
+                        .send_view_frames(service.clone(), frames, telemetry, true)
+                        .await;
+                }
+                Ok((delivery == ViewDelivery::Acknowledged).then_some(service))
+            }
+        }))
+        .await?;
+        Ok(receipts.into_iter().flatten().collect())
     }
 
     async fn broadcast_verified_view_frames(
         &self,
-        mut targets: Vec<Service>,
+        targets: Vec<Service>,
         requests: impl IntoIterator<Item = WireRequest>,
-    ) -> Result<VerifiedViewReceipts> {
-        let mut rejected = Vec::new();
-        for request in requests {
-            if targets.is_empty() {
+    ) -> Result<Vec<Service>> {
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let telemetry = self.runtime.telemetry();
+        let requests: Vec<_> = requests.into_iter().collect();
+        let frames = self.encode_view_frames(&requests, &telemetry)?;
+        let receipts = futures_util::future::join_all(targets.into_iter().map(|service| {
+            let (frames, telemetry) = (&frames, &telemetry);
+            async move {
+                let result = self
+                    .send_view_frames(service.clone(), frames, telemetry, true)
+                    .await;
+                (service, result)
+            }
+        }))
+        .await;
+        Ok(receipts
+            .into_iter()
+            .filter_map(|(service, result)| {
+                (result == ViewDelivery::Acknowledged).then_some(service)
+            })
+            .collect())
+    }
+
+    fn encode_view_frames(
+        &self,
+        requests: &[WireRequest],
+        telemetry: &crate::telemetry::TelemetryHandle,
+    ) -> Result<Vec<PooledFanoutFrame>> {
+        let trace = Some((telemetry, self.runtime.group_id()));
+        requests
+            .iter()
+            .map(|request| PooledFanoutFrame::encode(request, trace))
+            .collect()
+    }
+
+    async fn send_view_frames(
+        &self,
+        service: Service,
+        frames: &[PooledFanoutFrame],
+        telemetry: &crate::telemetry::TelemetryHandle,
+        require_ack: bool,
+    ) -> ViewDelivery {
+        let mut delivery = ViewDelivery::Acknowledged;
+        for frame in frames {
+            delivery = match frame
+                .send(service.clone(), &self.services, Some(telemetry))
+                .await
+                .response
+            {
+                Ok(WireResponse::Ok) => ViewDelivery::Acknowledged,
+                Ok(_) => ViewDelivery::Rejected,
+                Err(_) => ViewDelivery::Unavailable,
+            };
+            // A Portable share follows the corresponding Decision for this peer.
+            if require_ack && delivery != ViewDelivery::Acknowledged {
                 break;
             }
-            // When framing separates Decision and Portable, only send Portable
-            // to the peers that acknowledged the preceding Decision frame.
-            targets = self
-                .broadcast_request_to(targets, request)
-                .await?
-                .receipts
-                .into_iter()
-                .filter_map(|receipt| match receipt.response {
-                    Ok(WireResponse::Ok) => Some(receipt.service),
-                    Ok(_) => {
-                        rejected.push(receipt.service);
-                        None
-                    }
-                    Err(_) => None,
-                })
-                .collect();
         }
-        Ok(VerifiedViewReceipts {
-            acknowledged: targets,
-            rejected,
-        })
+        delivery
     }
 
     async fn broadcast_request_to(

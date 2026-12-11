@@ -370,8 +370,15 @@ impl NodeRuntime {
         if &target != required_target || !self.epoch_signing_permitted(&target) {
             return Ok(None);
         }
-        let retry_complete = self
-            .inner
+        if self.prefill_dispatch_complete(&target) {
+            return Ok(None);
+        }
+        self.broadcast_prefill_dispatch_for_target(Some(required_target))
+            .await
+    }
+
+    pub(crate) fn prefill_dispatch_complete(&self, target: &EpochTarget) -> bool {
+        self.inner
             .prefill_dispatch_retry
             .read()
             .expect("prefill retry lock poisoned")
@@ -380,12 +387,7 @@ impl NodeRuntime {
                 retry.dispatch.header.last_epoch == target.last_epoch
                     && retry.dispatch.header.nonce == target.nonce
             })
-            .is_some_and(|retry| retry.pending_recipients.is_empty());
-        if retry_complete {
-            return Ok(None);
-        }
-        self.broadcast_prefill_dispatch_for_target(Some(required_target))
-            .await
+            .is_some_and(|retry| retry.pending_recipients.is_empty())
     }
 
     /// Seeds buffered prefill dispatches into the specified active round.
@@ -400,13 +402,22 @@ impl NodeRuntime {
     /// needs the full routed set. Verified views can reconcile partial sets
     /// after this validator has sent its own prefill and waited for replies.
     pub fn try_activate_prefill_round(&self) -> Result<bool> {
+        self.activate_prefill_round(false)
+    }
+
+    pub(crate) fn activate_prefill_round(&self, advance_at_quorum: bool) -> Result<bool> {
         self.ensure_consensus_mode("activate prefill round")?;
         if self.current_consensus_round()? > 0 || self.quorum_round_count()? <= 1 {
             return Ok(true);
         }
 
         let status = self.prefill_stage_status()?;
-        let ready = status.ready();
+        let inbound = status.expected_senders.len() - status.missing_senders.len();
+        let ready = status.ready()
+            || (advance_at_quorum
+                && self.uses_verified_views()
+                && status.recorded_senders.contains(&status.self_key)
+                && inbound >= crate::algorithm::supermajority_count(status.expected_senders.len()));
         let partial_since = if !ready
             && self.uses_verified_views()
             && status.recorded_senders.contains(&status.self_key)
@@ -595,7 +606,21 @@ impl NodeRuntime {
     /// message after any incomplete broadcast.
     pub(crate) fn schedule_dispatch_retry(&self, round: u8, blocks_hash: HashType) -> Result<()> {
         let target = self.next_epoch_target()?;
+        self.schedule_dispatch_retry_for_target(&target, round, blocks_hash)
+    }
+
+    pub(crate) fn schedule_dispatch_retry_for_target(
+        &self,
+        target: &EpochTarget,
+        round: u8,
+        blocks_hash: HashType,
+    ) -> Result<()> {
         let mut state = self.inner.state.write().expect("state lock poisoned");
+        if state.epochchain.epochchain.last().is_none_or(|epoch| {
+            epoch.body.nonce.new_next() != target.nonce || epoch.hash != target.last_epoch
+        }) {
+            return Ok(());
+        }
         let quorum = state.get_mut_quorum(&target.last_epoch, target.nonce, round);
         if quorum
             .local_dispatch

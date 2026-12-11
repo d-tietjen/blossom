@@ -303,91 +303,18 @@ pub(crate) async fn broadcast_wire_request_pooled_traced(
     client: &TcpServiceClient,
     telemetry: Option<(&TelemetryHandle, ConsensusGroupId)>,
 ) -> Result<BroadcastReport> {
-    let trace = telemetry.and_then(|(sink, group)| {
-        sink.epoch_trace_enabled()
-            .then(|| FanoutTrace::new(&request, group))
-            .flatten()
-            .map(|trace| (sink, trace))
-    });
-    let trace = trace.as_ref().map(|(sink, trace)| (*sink, trace));
-    let bundled_envelopes = match &request {
-        WireRequest::VerifiedViews(envelopes) if trace.is_some() && envelopes.len() > 1 => {
-            envelopes.as_slice()
-        }
-        _ => &[],
-    };
-    let started = trace.and_then(|(sink, _)| sink.epoch_trace_start());
-    let frame = EncodedFrame::encode_wire_request(&request)?;
+    let packet = PooledFanoutFrame::encode(&request, telemetry)?;
+    let sink = telemetry.map(|(sink, _)| sink);
+    let started = sink.and_then(TelemetryHandle::epoch_trace_start);
     let count = targets.len();
-    let requests = targets.into_iter().map(|service| {
-        let client = client.clone();
-        let frame = frame.clone();
-        async move {
-            let request_started = trace.and_then(|(sink, _)| sink.epoch_trace_start());
-            let response = if let Some((sink, trace)) = trace {
-                let record = |stage, attempt, started_at, outcome| {
-                    let sending = stage == EpochTraceStage::PeerSend;
-                    let stage = if sending && trace.writer_blocks.is_some() {
-                        EpochTraceStage::WriterDispatch
-                    } else {
-                        stage
-                    };
-                    sink.trace_epoch(&trace.target, stage, |event| {
-                        trace.fields(event);
-                        event.started_at = started_at;
-                        event.peer = Some(service.public_key);
-                        event.bytes = Some(frame.framed_len());
-                        event.received = if sending { trace.writer_blocks } else { None };
-                        event.attempt = Some(attempt);
-                        event.outcome = outcome;
-                    });
-                    if sending {
-                        for envelope in bundled_envelopes {
-                            let message = FanoutTrace::verified_view(envelope);
-                            sink.trace_epoch(
-                                &message.target,
-                                EpochTraceStage::PeerMessage,
-                                |event| {
-                                    message.fields(event);
-                                    event.peer = Some(service.public_key);
-                                    event.attempt = Some(attempt);
-                                },
-                            );
-                        }
-                    }
-                };
-                client
-                    .request_frame_observed(&service, &frame, PeerIoTrace(Some(&record)))
-                    .await
-            } else {
-                client.request_frame(&service, &frame).await
-            };
-            let receipt = BroadcastReceipt {
-                target: service.public_key,
-                service,
-                response,
-            };
-            if let Some((sink, trace)) = trace {
-                sink.trace_epoch(&trace.target, EpochTraceStage::PeerRequest, |event| {
-                    trace.fields(event);
-                    event.started_at = request_started;
-                    event.peer = Some(receipt.target);
-                    event.bytes = Some(frame.framed_len());
-                    event.outcome = Some(if receipt.response.is_err() {
-                        "transport_error"
-                    } else if receipt.accepted() {
-                        "accepted"
-                    } else {
-                        "rejected"
-                    });
-                });
-            }
-            receipt
-        }
-    });
-    let receipts = futures_util::future::join_all(requests).await;
+    let receipts = futures_util::future::join_all(
+        targets
+            .into_iter()
+            .map(|service| packet.send(service, client, sink)),
+    )
+    .await;
     let report = BroadcastReport { receipts };
-    if let Some((sink, trace)) = trace {
+    if let (Some(sink), Some(trace)) = (sink, &packet.trace) {
         sink.trace_epoch(&trace.target, EpochTraceStage::FanoutComplete, |event| {
             trace.fields(event);
             event.started_at = started;
@@ -396,6 +323,103 @@ pub(crate) async fn broadcast_wire_request_pooled_traced(
         });
     }
     Ok(report)
+}
+
+/// A framed request shared by every recipient, with only small trace metadata
+/// retained alongside the encoded bytes.
+pub(crate) struct PooledFanoutFrame {
+    frame: EncodedFrame,
+    trace: Option<FanoutTrace>,
+    bundled: Vec<FanoutTrace>,
+}
+
+impl PooledFanoutFrame {
+    pub(crate) fn encode(
+        request: &WireRequest,
+        telemetry: Option<(&TelemetryHandle, ConsensusGroupId)>,
+    ) -> Result<Self> {
+        let trace = telemetry.and_then(|(sink, group)| {
+            sink.epoch_trace_enabled()
+                .then(|| FanoutTrace::new(request, group))
+                .flatten()
+        });
+        let bundled = match request {
+            WireRequest::VerifiedViews(envelopes) if trace.is_some() && envelopes.len() > 1 => {
+                envelopes.iter().map(FanoutTrace::verified_view).collect()
+            }
+            _ => Vec::new(),
+        };
+        let frame = EncodedFrame::encode_wire_request(request)?;
+        Ok(Self {
+            frame,
+            trace,
+            bundled,
+        })
+    }
+
+    pub(crate) async fn send(
+        &self,
+        service: Service,
+        client: &TcpServiceClient,
+        sink: Option<&TelemetryHandle>,
+    ) -> BroadcastReceipt {
+        let trace = sink.zip(self.trace.as_ref());
+        let request_started = trace.and_then(|(sink, _)| sink.epoch_trace_start());
+        let response = if let Some((sink, trace)) = trace {
+            let record = |stage, attempt, started_at, outcome| {
+                let sending = stage == EpochTraceStage::PeerSend;
+                let stage = if sending && trace.writer_blocks.is_some() {
+                    EpochTraceStage::WriterDispatch
+                } else {
+                    stage
+                };
+                sink.trace_epoch(&trace.target, stage, |event| {
+                    trace.fields(event);
+                    event.started_at = started_at;
+                    event.peer = Some(service.public_key);
+                    event.bytes = Some(self.frame.framed_len());
+                    event.received = if sending { trace.writer_blocks } else { None };
+                    event.attempt = Some(attempt);
+                    event.outcome = outcome;
+                });
+                if sending {
+                    for message in &self.bundled {
+                        sink.trace_epoch(&message.target, EpochTraceStage::PeerMessage, |event| {
+                            message.fields(event);
+                            event.peer = Some(service.public_key);
+                            event.attempt = Some(attempt);
+                        });
+                    }
+                }
+            };
+            client
+                .request_frame_observed(&service, &self.frame, PeerIoTrace(Some(&record)))
+                .await
+        } else {
+            client.request_frame(&service, &self.frame).await
+        };
+        let receipt = BroadcastReceipt {
+            target: service.public_key,
+            service,
+            response,
+        };
+        if let Some((sink, trace)) = trace {
+            sink.trace_epoch(&trace.target, EpochTraceStage::PeerRequest, |event| {
+                trace.fields(event);
+                event.started_at = request_started;
+                event.peer = Some(receipt.target);
+                event.bytes = Some(self.frame.framed_len());
+                event.outcome = Some(if receipt.response.is_err() {
+                    "transport_error"
+                } else if receipt.accepted() {
+                    "accepted"
+                } else {
+                    "rejected"
+                });
+            });
+        }
+        receipt
+    }
 }
 
 struct FanoutTrace {
