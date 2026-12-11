@@ -1,0 +1,44 @@
+\begin{figure*}[t]
+    \centering
+    \begin{tikzpicture}[
+        x=1cm,
+        y=1cm,
+        font=\small,
+        landmark/.style={circle, draw=black!55, fill=black!5, minimum size=8mm, inner sep=0pt},
+        member/.style={circle, draw=blue!65!black, fill=blue!7, minimum size=9mm, inner sep=0pt},
+        measured/.style={draw=black!38, dashed, line width=0.65pt},
+        inferred/.style={draw=blue!65!black, densely dotted, line width=1.15pt},
+        baseline/.style={draw=black!65, line width=0.8pt},
+        label/.style={fill=white, inner sep=1.5pt, text=black!62, font=\scriptsize},
+        note/.style={align=left, text=black!62, font=\scriptsize}
+    ]
+        \coordinate (origin) at (0,0);
+        \node[landmark] (a) at (1.0,0.8) {\(a\)};
+        \node[landmark] (b) at (10.8,0.8) {\(b\)};
+        \node[landmark] (c) at (3.1,5.0) {\(c\)};
+        \node[member] (u) at (4.7,2.2) {\(u\)};
+        \node[member] (v) at (8.4,3.8) {\(v\)};
+
+        \draw[baseline] (a) -- node[label, below=2pt] {\(d_{ab}\)} (b);
+        \draw[measured] (a) -- node[label, left=1pt] {\(d_{ac}\)} (c);
+        \draw[measured] (b) -- node[label, right=1pt] {\(d_{bc}\)} (c);
+
+        \draw[measured] (u) -- node[label, below left=1pt] {\(d_{au}\)} (a);
+        \draw[measured] (u) -- node[label, below=1pt] {\(d_{bu}\)} (b);
+        \draw[measured] (u) -- node[label, left=1pt] {\(d_{cu}\)} (c);
+
+        \draw[measured] (v) -- node[label, above left=1pt] {\(d_{av}\)} (a);
+        \draw[measured] (v) -- node[label, right=1pt] {\(d_{bv}\)} (b);
+        \draw[measured] (v) -- node[label, above=1pt] {\(d_{cv}\)} (c);
+
+        \draw[inferred] (u) -- node[label, above=2pt, text=blue!65!black]
+            {\(\widetilde d_{uv}=\lVert p_u-p_v\rVert_2\)} (v);
+
+        \node[note, anchor=west] at (11.7,4.55)
+            {solid: anchor baseline\\dashed: measured RTT relationships\\dotted: inferred relationship};
+        \node[note, anchor=west, text width=3.3cm] at (11.7,2.15)
+            {\(u\) and \(v\) need not communicate directly. Their shared anchors determine local coordinates and retain the interval \([L_{uv},U_{uv}]\).};
+    \end{tikzpicture}
+    \caption{Trigonometric reconstruction of an unmeasured network relationship. Anchors \(a,b,c\) have known pairwise RTT distances, and both \(u\) and \(v\) have measured relationships to those anchors. The law of cosines places each node relative to baseline \(ab\); anchor \(c\) resolves the reflection ambiguity. Blossom then estimates the previously unmeasured \(u\)-to-\(v\) RTT from the coordinate distance and clamps it to the triangle-inequality bounds supplied by all common anchors.}
+    \label{fig:latency_topology}
+\end{figure*}

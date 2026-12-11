@@ -1,0 +1,299 @@
+\section{Implementation-Aligned Projections}\label{proj}
+
+This section replaces the first-order projection model with one that matches
+the implemented protocol. The v1 model used a single latency value \(\ell\) and
+treated it as a representative network latency. The implementation requires a
+more precise model: a quorum stage can advance once the required
+supermajority has arrived, so finality is governed by the slowest member of
+the fastest safe supermajority, not by arithmetic average latency.
+
+\subsection{Protocol Throughput and Finality}\label{proj:tps}
+
+We use the following variables:
+
+\begin{description}
+\item[\(n\)] active validator count.
+\item[\(q\)] quorum size. The current implementation uses \(q=6\).
+\item[\(D(n,q)\)] tensor dimension selected by the implementation, where
+\(D(n,q)=\max(1,\lceil \log_q(n)\rceil)\).
+\item[\(R_2(n,q)\)] active verified consensus rounds after v2 prefill
+dispatch. For the large-network path where \(D(n,q)>1\),
+\(R_2(n,q)=D(n,q)-1\). Without prefill dispatch, the legacy value is
+\(D(n,q)\).
+\item[\(\rho\)] prefill route width per future tensor frontier. The default
+single-route profile uses \(\rho=1\). In the trustless withholding model,
+\(\rho=\phi+1\), where \(\phi\) is the configured number of Byzantine
+full-payload withholders tolerated per branch.
+\item[\(\sigma\)] propagation strategy. The implementation models
+latency-oriented full-block push and bandwidth-oriented inventory-then-missing
+propagation separately.
+\item[\(P_{\rho}(n,q)\)] remote prefill recipient count under route width
+\(\rho\). In the default single-route profile,
+\(P_{\rho}(n,q)=\min(n-1,D(n,q)(q-1))\). In the general profile,
+\[
+P_{\rho}(n,q)=\min(n-1,\rho D(n,q)(q-1)).
+\]
+\item[\(H_{\mathrm{view}}(n,q)\)] unique coordinate-line view available to one
+validator after deterministic v2 prefill contacts:
+\[
+H_{\mathrm{view}}(n,q)=1+\min(n-1,D(n,q)(q-1)).
+\]
+\item[\(q_Q=|Q|\)] realized size of quorum \(Q\). For ideal schedules
+\(q_Q=q\); overflow quorums may be larger.
+\item[\(S(q_Q)\)] implemented quorum supermajority threshold, where
+\(S(q_Q)=q_Q-\lfloor q_Q/3 \rfloor\).
+\item[\(F(q_Q)\)] Byzantine safety bound for quorum \(Q\), where
+\(F(q_Q)=\lfloor (q_Q-1)/3 \rfloor\).
+\item[\(\beta\)] transactions per block.
+\item[\(\tau\)] transaction payload size in bytes.
+\item[\(E\)] block utilization, \(0 \le E \le 1\).
+\item[\(\ell\)] one-hop latency in the uniform-latency reduction of the
+latency-distribution model.
+\item[\(b_{1/3}\)] bandwidth of the lower-third infrastructure class, measured
+in bytes per second.
+\item[\(t_{1/3}\)] thread count of the lower-third infrastructure class.
+\item[\(\nu_{1/3}\)] signature verifications per second per thread for the
+lower-third infrastructure class.
+\end{description}
+
+\subsection{Quorum Scaling and Prefill View}\label{proj:quorum_scaling}
+
+The useful scaling property of the tensor schedule is not that a node directly
+talks to every validator. Instead, each node needs to touch the coordinate-line
+contacts that span the tensor dimensions used by the epoch. For an ideal tensor
+of depth \(D(n,q)=\lceil\log_q n\rceil\), a node belongs to one quorum line in
+each dimension. Each line contributes \(q-1\) remote peers because the source
+node is shared by every line. Therefore the number of unique nodes in the local
+view is:
+\[
+    H_{\mathrm{view}}(n,q)
+    =
+    1 + D(n,q)(q-1),
+\]
+capped at \(n\) for small or non-ideal networks. This is the quantity a reader
+should use when asking how many direct contacts let one validator obtain a
+network-wide tensor view through the structured schedule. It is distinct from
+consensus finality: prefill provides availability and routing evidence, while
+later verified stages still provide signed commit evidence.
+
+For \(q=6\) and \(D=10\), the tensor capacity is
+\(6^{10}=60{,}466{,}176\) validators, but the coordinate-line view for a single
+validator is \(1+10(6-1)=51\) nodes. Figure \ref{fig:network_view_scaling}
+compares this logarithmic view growth with a full P2P mesh and a centralized
+client/server architecture.
+
+\input{figures/network_view_scaling}
+
+The implemented finality model must also include a latency distribution. Let
+\(\delta_{u,v}^{(a)}\) be the one-way latency from sender \(u\) to receiver
+\(v\) during stage \(a\). For a quorum \(Q\) with realized size \(q_Q=|Q|\),
+define the stage latency ceiling for receiver \(v\) as the \(S(q_Q)\)-th order
+statistic of the valid arrivals:
+\[
+\lambda_{a}(Q,v)
+=
+\operatorname{os}_{S(q_Q)}
+\left(
+\left\{
+\delta_{u,v}^{(a)} : u \in Q
+\right\}
+\right).
+\]
+The local node's own vote may be represented with latency \(0\). With
+\(q=6\), the threshold is \(S(6)=4\), so this expression waits for the fourth
+valid vote and excludes the two slowest or absent validators from the liveness
+ceiling.
+
+The quorum stage latency is the slowest receiver that must participate in the
+accepted supermajority:
+\[
+\Lambda_a(Q)
+=
+\operatorname{os}_{S(q_Q)}
+\left(
+\left\{
+\lambda_a(Q,v) : v \in Q
+\right\}
+\right).
+\]
+This is the boundary between the fastest two-thirds and the slowest one-third
+of the quorum. It is intentionally not the mean latency. Average latency can be
+reported as an operational diagnostic, but it must not be used as the finality
+ceiling for a Byzantine-tolerant model.
+
+Let \(A_\mu\) be the ordered stage list for protocol mode \(\mu\). For the
+trusted path,
+\[
+A_{\mathrm{trusted}}=\{\mathrm{dispatch}\}.
+\]
+For the verified path,
+\[
+A_{\mathrm{verified}}
+=
+\{\mathrm{dispatch},\mathrm{echo},\mathrm{verification},
+\mathrm{proposal},\mathrm{commit}\}.
+\]
+The v2 prefill stage is a one-hop data-availability stage, not a consensus
+stage. Let \(\Pi(n,q,\rho)\) be the modeled latency of that prefill hop. Larger
+\(\rho\) values increase initial bytes and the number of prefill recipients,
+but they do not add another consensus round. The modeled
+propagation latency for the prefill-dispatch path is therefore:
+\[
+L_\mu(n,q)
+=
+\Pi(n,q,\rho)+
+\sum_{r=1}^{R_2(n,q)}
+\sum_{a \in A_\mu}
+\max_{Q \in \mathcal{Q}_r}
+\Lambda_a(Q).
+\]
+For the legacy path without prefill dispatch, set \(\Pi(n,q,\rho)=0\) and replace
+\(R_2(n,q)\) with \(D(n,q)\).
+
+If every directed edge has the same latency \(\ell\), and writing
+\(D=D(n,q)\), this reduces to
+\[
+\begin{aligned}
+L_{\mathrm{trusted}}(n,q)
+&=\left(1+|A_{\mathrm{trusted}}|(D-1)\right)\ell\\
+&=D\ell,
+\end{aligned}
+\]
+\[
+\begin{aligned}
+L_{\mathrm{verified}}(n,q)
+&=\left(1+|A_{\mathrm{verified}}|(D-1)\right)\ell\\
+&=\left(1+5(D-1)\right)\ell,\quad D>1.
+\end{aligned}
+\]
+The coefficient \(5\) is the verified message-stage count
+\(|A_{\mathrm{verified}}|\), not the quorum-derived value \(q-1\). The
+\(q\)-dependent term appears in the prefill fanout and local view formulas as
+\(D(n,q)(q-1)\).
+For \(n=36\) and \(q=6\), \(D(n,q)=2\). The trusted path still uses two
+data-moving stages, while the verified v2 path uses one prefill hop plus one
+five-message verified round, or six network stages. The legacy verified path
+without prefill uses ten network stages.
+
+The block-time model is:
+\[
+B_t =
+C_{\mathrm{form}}(n)
++
+\frac{W_\mu(n,q,\beta,E,\tau)}{b_{1/3}}
++
+\frac{V(n,\beta,E)}{\nu_{1/3}t_{1/3}}
++
+L_\mu(n,q),
+\]
+where \(W_\mu\) is implementation-modeled wire traffic and \(V\) is the number
+of required verification operations. Throughput is:
+\[
+T_\mu=\frac{\beta n E}{B_t}.
+\]
+
+The wire term \(W_\mu(n,q,\beta,E,\tau)\) must be interpreted with the selected
+propagation strategy \(\sigma\). Full-block push has lower stage count and
+higher duplicate payload traffic. Inventory-then-missing has lower payload
+traffic when recipients already hold many blocks, but it pays an additional
+hash-advertise and missing-byte exchange. The adaptive implementation selects
+inventory only when the modeled saved transfer time exceeds the extra
+round-trip cost and the selected trust boundary admits the plan. In trusted
+mode this can use hash-only inventory. In trustless mode, the same projection
+must include manifest authentication, holder redundancy, and failure of unsafe
+single-holder pull plans; otherwise the projection is measuring a private
+optimization, not the public verified protocol.
+
+For all-node convergence rather than finality, replace the order statistic in
+\(\Lambda_a(Q)\) with a maximum over all non-faulty receivers. That stricter
+model is useful for catch-up and observer health analysis, but it is not the
+right ceiling for finality throughput when the protocol can finalize after a
+safe supermajority.
+
+\subsection{Latency Ceiling Proof Sketch}\label{proj:latency-proof}
+
+The implementation accepts a stage proof only after it observes
+\(S(q_Q)=q_Q-\lfloor q_Q/3 \rfloor\) distinct valid signatures from quorum
+\(Q\). Therefore, at most
+\(\lfloor q_Q/3 \rfloor\) validators can be slow, absent, or non-responsive
+without preventing liveness. The earliest time at which a receiver can accept
+the stage is exactly the arrival time of the \(S(q_Q)\)-th valid message. This
+is an order statistic, not an average.
+
+Safety follows from quorum intersection. Any two accepted vote sets of size
+\(S(q_Q)\) intersect in at least \(2S(q_Q)-q_Q\) validators. For
+\(F(q_Q)=\lfloor (q_Q-1)/3 \rfloor\), this intersection is always larger than
+\(F(q_Q)\), so under the Byzantine bound the intersection contains at least
+one honest validator. Since an honest validator signs only one valid body for a
+given epoch, nonce, round, and stage, two conflicting accepted proofs cannot
+both be valid. Whole-validator admission proofs use the same formula with the
+explicit domain size \(|V_e|=n\).
+
+Thus, the correct latency ceiling for finality is the slowest arrival inside
+the first safe supermajority. The slowest one-third can affect catch-up time,
+observer health, and eventual all-node convergence, but it does not define
+the finality ceiling unless the protocol is configured to require every node
+to complete the stage.
+
+\subsection{Fault Tolerance}\label{proj:ft}
+
+The implemented verified path requires supermajority evidence for epoch
+approval, repair, reconnect ping evidence, reconnect catch-up proofs, and
+reconnect admission votes. The threshold is always counted over distinct
+current validator identities and is bound to the current epoch and proof body.
+This prevents replayed evidence, duplicate votes, and Sybil identity changes
+from increasing the proof count.
+
+The v2 safety claim is therefore narrower and more precise than the informal
+v1 statement: a six-member quorum can continue without two slow participants,
+but the honest-overlap Byzantine safety proof for conflicting supermajority
+proofs admits one Byzantine equivocator in that six-member quorum. Larger
+validator sets preserve the standard less-than-one-third Byzantine bound.
+
+\subsection{Failure Bleed}\label{proj:fb}
+
+Failure bleed remains the case where a faulty quorum prevents honest members
+from learning data that the rest of the network has accepted. The implemented
+mitigation is now expressed as reconciliation rather than as a purely
+theoretical second recursion. When a node lacks a certified summary quorum for
+an epoch, it collects signed manifests, rebuilds the candidate block set, and
+admits the result only after the same supermajority threshold is satisfied.
+This behavior is exercised in the simulator and should be modeled as an
+exception path with additional latency and bandwidth, rather than as the
+default epoch path.
+
+\subsection{Dynamic Utilization}\label{proj:dyn_ut}
+
+The dynamic utilization model continues to use \(E\) as the block utilization
+term, but the v2 model moves utilization through the implementation-modeled
+wire function \(W_\mu(n,q,\beta,E,\tau)\). For \(q=6\) and \(n=36\), measured
+wire traffic is close to the all-to-all lower bound because every node must
+eventually learn every node's block. Smaller or non-square quorums can exceed
+that bound due to repeated full-payload propagation across intermediate
+quorum rounds.
+
+The legacy maximum-load projection figures remain useful as historical
+context for the original model.
+
+\input{figures/proj_small}
+\input{figures/proj_large}
+
+The utilization overlays below retain the historical v1 utilization
+curves as the baseline and add v2 operating envelopes in blue. The finality
+envelope remains normalized against v1 full-block saturation, so the reader
+can see the absolute finality-time reduction available at the same block
+saturation; in this graph, lower values are better. The
+throughput-retention envelope is normalized against each
+protocol's own full-saturation throughput, so it is capped at \(100\%\) and
+shows the percentage change in throughput as utilization changes. The same
+projection term from the benchmark overlay is used here:
+\[
+  r(n)=\frac{\max(1,\lceil\log_q n\rceil-1)}{\lceil\log_q n\rceil}.
+\]
+Finality is scaled by \(r(n)\). Absolute throughput is scaled by \(1/r(n)\) in
+the benchmark overlay, while the utilization graph reports percentage
+retention against each protocol's own saturated throughput.
+
+\input{figures/fin_change_v2_projection}
+\input{figures/tps_change_v2_projection}
+\input{figures/comp_change_v2_projection}

@@ -1,0 +1,106 @@
+\begin{figure}[!t]
+    \centering
+    \begin{tikzpicture}
+      \begin{axis}[
+        axis y line*=left,
+        axis x line*=bottom,
+        xlabel = Network Utilization (\(U \equiv E\)),
+        ylabel= Throughput Retention,
+        scaled y ticks=false,
+        xticklabel={\pgfmathparse{\tick*100}\pgfmathprintnumber{\pgfmathresult}\%},
+        yticklabel={\pgfmathparse{\tick*100}\pgfmathprintnumber{\pgfmathresult}\%},
+        ymin=0,
+        ymax=1.05,
+        width=0.96\linewidth,
+        height=0.22\textheight,
+        legend style={at={(0.5,1.18)}, anchor=south, legend columns=2, font=\tiny},
+      ]
+
+        \addplot[mark=x,color=black] coordinates{
+            (1, 1)
+            (.9,.9426)
+            (.8,.8838)
+            (.7,.8181)
+            (.6,.7444)
+            (.5,.6609)
+            (.4,.5658)
+            (.3,.4564)
+            (.2,.3291)
+            (.1,.1792)
+          };
+        \addlegendentry{100 nodes v1}
+
+        \addplot[mark=x,color=blue,dashed] coordinates{
+            (1,1)
+            (.9,.9426)
+            (.8,.8838)
+            (.7,.8181)
+            (.6,.7444)
+            (.5,.6609)
+            (.4,.5658)
+            (.3,.4564)
+            (.2,.3291)
+            (.1,.1792)
+          };
+        \addlegendentry{100 nodes v2}
+
+        \addplot[mark=o,color=black] coordinates{
+            (1, 1)
+            (.9,.9727)
+            (.8,.9487)
+            (.7,.9195)
+            (.6,.8832)
+            (.5,.837)
+            (.4,.7761)
+            (.3,.6922)
+            (.2,.5691)
+            (.1,.3711)
+          };
+        \addlegendentry{1,000 nodes v1}
+
+        \addplot[mark=o,color=blue,dashed] coordinates{
+            (1,1)
+            (.9,.9727)
+            (.8,.9487)
+            (.7,.9195)
+            (.6,.8832)
+            (.5,.837)
+            (.4,.7761)
+            (.3,.6922)
+            (.2,.5691)
+            (.1,.3711)
+          };
+        \addlegendentry{1,000 nodes v2}
+
+        \addplot[mark=square,color=black] coordinates{
+            (1, 1)
+            (.9,.9902)
+            (.8,.9889)
+            (.7,.9872)
+            (.6,.9849)
+            (.5,.9818)
+            (.4,.9771)
+            (.3,.9695)
+            (.2,.9545)
+            (.1,.9122)
+          };
+        \addlegendentry{10,000 nodes v1}
+
+        \addplot[mark=square,color=blue,dashed] coordinates{
+            (1,1)
+            (.9,.9902)
+            (.8,.9889)
+            (.7,.9872)
+            (.6,.9849)
+            (.5,.9818)
+            (.4,.9771)
+            (.3,.9695)
+            (.2,.9545)
+            (.1,.9122)
+          };
+        \addlegendentry{10,000 nodes v2}
+      \end{axis}
+    \end{tikzpicture}
+    \caption{Projected v2 percentage change in throughput versus network utilization, overlaid on the historical v1 utilization model. Throughput retention is normalized against each protocol's own full-saturation throughput, so the curves are capped at \(100\%\). Under the current one-wave projection, v2 improves the absolute full-saturation TPS shown in Figure \ref{fig:test_tps_v2_projection}, while retaining the same bounded percentage response to lower utilization.}
+    \label{fig:tps_change_v2_projection}
+\end{figure}

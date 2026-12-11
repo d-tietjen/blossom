@@ -1,0 +1,106 @@
+\begin{figure}[!t]
+    \centering
+    \begin{tikzpicture}
+      \begin{axis}[
+        axis y line*=left,
+        axis x line*=bottom,
+        xlabel = Network Utilization (\(U \equiv E\)),
+        ylabel= Normalized Finality Time (lower is better),
+        scaled y ticks=false,
+        xticklabel={\pgfmathparse{\tick*100}\pgfmathprintnumber{\pgfmathresult}\%},
+        yticklabel={\pgfmathparse{\tick*100}\pgfmathprintnumber{\pgfmathresult}\%},
+        ymin=0,
+        ymax=1.05,
+        width=0.96\linewidth,
+        height=0.22\textheight,
+        legend style={at={(0.5,1.18)}, anchor=south, legend columns=2, font=\tiny},
+      ]
+
+        \addplot[mark=x,color=black] coordinates{
+            (1, 1)
+            (.9,.9548)
+            (.8,.9052)
+            (.7,.8556)
+            (.6,.8061)
+            (.5,.7565)
+            (.4,.7069)
+            (.3,.6573)
+            (.2,.6078)
+            (.1,.5582)
+          };
+        \addlegendentry{100 nodes v1}
+
+        \addplot[mark=x,color=blue,dashed] coordinates{
+            (1,.6667)
+            (.9,.6365)
+            (.8,.6035)
+            (.7,.5704)
+            (.6,.5374)
+            (.5,.5043)
+            (.4,.4713)
+            (.3,.4382)
+            (.2,.4052)
+            (.1,.3721)
+          };
+        \addlegendentry{100 nodes v2}
+
+        \addplot[mark=o,color=black] coordinates{
+            (1, 1)
+            (.9,.9253)
+            (.8,.8433)
+            (.7,.7613)
+            (.6,.6793)
+            (.5,.5974)
+            (.4,.5154)
+            (.3,.4334)
+            (.2,.3514)
+            (.1,.2694)
+          };
+        \addlegendentry{1,000 nodes v1}
+
+        \addplot[mark=o,color=blue,dashed] coordinates{
+            (1,.7500)
+            (.9,.6940)
+            (.8,.6325)
+            (.7,.5710)
+            (.6,.5095)
+            (.5,.4481)
+            (.4,.3866)
+            (.3,.3251)
+            (.2,.2636)
+            (.1,.2021)
+          };
+        \addlegendentry{1,000 nodes v2}
+
+        \addplot[mark=square,color=black] coordinates{
+            (1, 1)
+            (.9,.9089)
+            (.8,.809)
+            (.7,.7091)
+            (.6,.6092)
+            (.5,.5093)
+            (.4,.4094)
+            (.3,.3094)
+            (.2,.2095)
+            (.1,.1096)
+          };
+        \addlegendentry{10,000 nodes v1}
+
+        \addplot[mark=square,color=blue,dashed] coordinates{
+            (1,.8333)
+            (.9,.7574)
+            (.8,.6742)
+            (.7,.5909)
+            (.6,.5077)
+            (.5,.4244)
+            (.4,.3412)
+            (.3,.2578)
+            (.2,.1746)
+            (.1,.0913)
+          };
+        \addlegendentry{10,000 nodes v2}
+      \end{axis}
+    \end{tikzpicture}
+    \caption{Projected v2 finality utilization envelope overlaid on the historical v1 utilization model. The y-axis is normalized finality time against v1 full-saturation finality for each network size, so lower percentages represent faster epoch finality. For \(q=6\), v2 scales finality by \(r(n)=\max(1,\lceil\log_q n\rceil-1)/\lceil\log_q n\rceil\), so the blue curves show the lower finality-time envelope available at the same network utilization.}
+    \label{fig:fin_change_v2_projection}
+\end{figure}

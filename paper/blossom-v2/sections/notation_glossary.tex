@@ -1,0 +1,267 @@
+\section{Notation Glossary}\label{notation:glossary}
+
+This glossary fixes the notation used by the v2 implementation-aligned
+sections. Historical v1 projection text keeps its local context, but current v2
+claims use the meanings below. In particular, \(n\) always denotes the active
+validator count and \(q\) denotes quorum size. Generic threshold proofs write
+the counted domain size explicitly as \(|C|\) so it is not confused with the
+quorum variable.
+
+\noindent\textbf{v1.} Historical Blossom protocol baseline and measured
+deployment benchmark path. V1 uses one verified data-spreading consensus wave
+per tensor frontier and is retained for comparison.
+
+\noindent\textbf{v2.} Current implementation-aligned Blossom protocol path.
+V2 adds deterministic prefill dispatch before verified consensus and treats
+the later verified rounds, manifests, reconciliation, membership evidence, and
+feature compatibility checks as the normative trustless behavior.
+
+\noindent\textbf{Trusted path.} Private known-operator deployment mode exposed
+as \texttt{TrustMode::Trusted}. It preserves deterministic topology and block
+integrity checks, but treats membership as the authentication boundary and can
+use unsigned trusted dispatch and availability wrappers.
+
+\noindent\textbf{Trustless/verified path.} Public Byzantine-security deployment
+mode exposed as \texttt{TrustMode::Verified}. It verifies signed messages,
+signed or quorum-certified evidence, distinct-validator thresholds, signature
+trees, and authenticated availability transfer.
+
+\subsection{Validators, Quorums, and Thresholds}
+
+\noindent\textbf{\(e\).} Epoch index.
+
+\noindent\textbf{\(V_e\).} Current validator set for epoch \(e\).
+
+\noindent\textbf{\(n=|V_e|\).} Active validator count. This is the size of the
+current network view, not a quorum-local count.
+
+\noindent\textbf{\(q\).} Configured quorum size. The current production profile
+uses \(q=6\).
+
+\noindent\textbf{\(q_Q=|Q|\).} Realized size of quorum \(Q\). In ideal tensor
+schedules \(q_Q=q\); overflow quorums may be larger.
+
+\noindent\textbf{\(i,j,u,v\).} Validator indices. In latency formulas, \(u\)
+is the sender and \(v\) is the receiver.
+
+\noindent\textbf{\(h_e\).} Epoch seed used by deterministic scheduling.
+
+\noindent\textbf{\(s\).} Shuffle flag in quorum schedule proofs. \(s=0\)
+means sorted validator order and \(s=1\) means epoch-seeded shuffle.
+
+\noindent\textbf{\(\pi_e\).} Canonical validator ordering for epoch \(e\),
+after optional deterministic shuffle.
+
+\noindent\textbf{\(a_i\), \(a_{i,r}\), and \(c\).} Tensor coordinate for
+validator \(i\), the coordinate value at round \(r\), and a local coordinate
+value varied inside a quorum schedule proof.
+
+\noindent\textbf{\(Q_i(r)\).} The quorum containing validator \(i\) at round
+\(r\).
+
+\noindent\textbf{\(Q\).} A generic quorum.
+
+\noindent\textbf{\(\mathcal{Q}_r\).} Set of quorums participating in round
+\(r\).
+
+\noindent\textbf{\(C\).} Current threshold domain in a proof. It may be the
+whole validator set or a quorum-local set.
+
+\noindent\textbf{\(|C|\).} Size of the current threshold domain when the proof
+is not specifically quorum-local.
+
+\noindent\textbf{\(S(q)\), \(S(q_Q)\), and \(S(|C|)\).} Supermajority
+threshold. For the configured quorum size:
+\[
+    S(q)=q-\left\lfloor\frac{q}{3}\right\rfloor .
+\]
+For a realized quorum use \(S(q_Q)\); for a non-quorum threshold domain use
+\(S(|C|)\).
+
+\noindent\textbf{\(F(q)\), \(F(q_Q)\), and \(F(|C|)\).} Byzantine safety
+bound. For the configured quorum size:
+\[
+    F(q)=\left\lfloor\frac{q-1}{3}\right\rfloor .
+\]
+For a realized quorum use \(F(q_Q)\); for a non-quorum threshold domain use
+\(F(|C|)\).
+
+\noindent\textbf{\(Q_{\mathrm{reg}}\), \(q_{\mathrm{reg}}\).} Register matrix
+quorum and its size, \(q_{\mathrm{reg}}=|Q_{\mathrm{reg}}|\).
+
+\noindent\textbf{\(E^\star\).} De-duplicated admission evidence restricted to
+the current validator set.
+
+\noindent\textbf{\(M_{\mathrm{msg}}\).} Per-peer message factor used in the
+historical consensus-tree cost comparison.
+
+\noindent\textbf{\(\mathcal{D}^i_{\alpha}\).} Dataset held by the
+\(\alpha\)-th participant in illustrative quorum \(q_i\).
+
+\noindent\textbf{\(\Sigma_i\).} Union of datasets accumulated by illustrative
+quorum \(q_i\).
+
+\subsection{Topology and Prefill Dispatch}
+
+\noindent\textbf{\(D(n,q)\).} Tensor depth selected by the implementation:
+\[
+    D(n,q)=\max(1,\lceil\log_q n\rceil).
+\]
+
+\noindent\textbf{\(R_2(n,q)\).} Active verified consensus rounds after v2
+prefill dispatch. For \(D(n,q)>1\), \(R_2(n,q)=D(n,q)-1\).
+
+\noindent\textbf{\(\rho\).} Prefill route width per future tensor frontier.
+
+\noindent\textbf{\(\phi\).} Configured number of Byzantine full-payload
+withholders tolerated per branch. The trustless withholding profile sets
+\(\rho=\phi+1\).
+
+\noindent\textbf{\(P_\rho(n,q)\).} Remote prefill recipient count:
+\[
+    P_\rho(n,q)=
+    \min(n-1,\rho D(n,q)(q-1)).
+\]
+
+\noindent\textbf{\(H_{\mathrm{view}}(n,q)\).} Unique coordinate-line view
+available to one validator after deterministic v2 prefill contacts:
+\[
+    H_{\mathrm{view}}(n,q)=1+\min(n-1,D(n,q)(q-1)).
+\]
+
+\noindent\textbf{\(r_b\).} Number of eligible replica holders for block \(b\)
+in a reconciliation manifest.
+
+\noindent\textbf{\(\sigma\).} Propagation strategy. The current implementation
+models \texttt{PushFullBlocks} for low latency and
+\texttt{InventoryThenMissing} for bandwidth reduction.
+
+\noindent\textbf{\(H_b\).} Advertised holder set for block \(b\) in an
+inventory or manifest-based propagation plan.
+
+\noindent\textbf{\(\Phi_b\).} Modeled withholding subset of \(H_b\). Trustless
+inventory requires at least one live holder after removing \(\Phi_b\).
+
+\subsection{Latency, Throughput, and Utilization}
+
+\noindent\textbf{\(\mu\).} Protocol mode index, such as trusted or verified.
+
+\noindent\textbf{\(A_\mu\).} Ordered stage list for mode \(\mu\).
+
+\noindent\textbf{\(a\).} Protocol stage index inside a stage list.
+
+\noindent\textbf{\(\delta_{u,v}^{(a)}\).} One-way latency from sender \(u\) to
+receiver \(v\) during stage \(a\).
+
+\noindent\textbf{\(\lambda_a(Q,v)\).} Receiver-local stage latency ceiling:
+the \(S(q_Q)\)-th valid arrival at receiver \(v\) for quorum \(Q\).
+
+\noindent\textbf{\(\Lambda_a(Q)\).} Quorum stage latency ceiling: the
+\(S(q_Q)\)-th receiver-local ceiling among quorum members.
+
+\noindent\textbf{\(\Pi(n,q,\rho)\).} Modeled latency of the one-hop prefill
+dispatch stage.
+
+\noindent\textbf{\(\ell\).} Uniform one-hop latency used only in the simplified
+latency reduction.
+
+\noindent\textbf{\(r_{u\rightarrow v}^{(j)}\) and
+\(\widehat r_{u\rightarrow v}^{(j)}\).} The \(j\)-th measured RTT from node
+\(u\) to peer \(v\), and its exponentially weighted moving average.
+
+\noindent\textbf{\(\gamma\).} New-sample weight in the latency EWMA, with
+\(0<\gamma\leq 1\). The implementation default is \(0.25\).
+
+\noindent\textbf{\(d_{uv}\).} Fresh, symmetrized RTT relationship distance
+between nodes \(u\) and \(v\). When only one direction is available, it denotes
+that one-sided RTT observation.
+
+\noindent\textbf{\(\mathcal A_{uv}\).} Common fresh anchor set for an
+unmeasured node pair \(u,v\).
+
+\noindent\textbf{\(L_{uv}\) and \(U_{uv}\).} Lower and upper RTT bounds
+obtained by intersecting the triangle inequalities from every common anchor.
+
+\noindent\textbf{\(p_z=(x_z,y_z)\).} Local two-dimensional coordinate of node
+\(z\) obtained from one non-collinear anchor triple.
+
+\noindent\textbf{\(\widetilde d_{uv}\) and \(\widehat d_{uv}\).} Raw
+trilaterated RTT distance and the final estimate clamped to
+\([L_{uv},U_{uv}]\).
+
+\noindent\textbf{\(\beta\).} Transactions per block.
+
+\noindent\textbf{\(\tau\).} Transaction payload size in bytes.
+
+\noindent\textbf{\(E\).} Block utilization, with \(0\le E\le 1\).
+
+\noindent\textbf{\(U\).} Network utilization used in utilization charts. In
+the projection figures, \(U\equiv E\).
+
+\noindent\textbf{\(C_{\mathrm{form}}(n)\).} Modeled cost of forming a block for
+a network of size \(n\).
+
+\noindent\textbf{\(W_\mu(n,q,\beta,E,\tau)\).} Implementation-modeled wire
+traffic in mode \(\mu\).
+
+\noindent\textbf{\(V(n,\beta,E)\).} Required verification operations.
+
+\noindent\textbf{\(b_{1/3}\).} Bandwidth of the lower-third infrastructure
+class, measured in bytes per second.
+
+\noindent\textbf{\(t_{1/3}\).} Thread count of the lower-third infrastructure
+class.
+
+\noindent\textbf{\(\nu_{1/3}\).} Signature verifications per second per thread
+for the lower-third infrastructure class. When no lower-third qualifier is
+needed, the paper uses \(\nu\).
+
+\noindent\textbf{\(B_t\).} Block time.
+
+\noindent\textbf{\(L_\mu(n,q)\).} Modeled propagation latency in mode \(\mu\).
+
+\noindent\textbf{\(T_\mu\).} Throughput in mode \(\mu\).
+
+\noindent\textbf{\(r(n)\).} v2 projection scaling term used in benchmark
+overlays:
+\[
+    r(n)=\frac{\max(1,\lceil\log_q n\rceil-1)}{\lceil\log_q n\rceil}.
+\]
+
+\noindent\textbf{\(\mathcal{T}(E)\).} Capped throughput-retention curve in the
+utilization overlay.
+
+\noindent\textbf{\(\mathcal{F}(E)\).} Finality envelope in the utilization
+overlay. This is intentionally distinct from \(F(q)\), the Byzantine safety
+bound.
+
+\noindent\textbf{\(A_{\mathrm{util}}(E)\).} Utilization advantage score:
+\[
+    A_{\mathrm{util}}(E)=\mathcal{T}(E)-\mathcal{F}(E).
+\]
+
+\subsection{Fair Ordering}
+
+\noindent\textbf{\(\mathcal{B}\).} Accepted block map for an epoch.
+
+\noindent\textbf{\(b\).} A block when used as a subscript or element of
+\(\mathcal{B}\).
+
+\noindent\textbf{\(N_{\mathrm{tx}}(\mathcal{B})\).} Accepted transaction
+population:
+\[
+    N_{\mathrm{tx}}(\mathcal{B})=\sum_{b\in \mathcal{B}} |\mathrm{txs}(b)|.
+\]
+
+\noindent\textbf{\(h_b\).} Block hash or block-header hash used in fair
+ordering.
+
+\noindent\textbf{\(K_b\).} Fair ordering key assigned to block \(b\).
+
+\subsection{Reserved Usage}
+
+The v2 proof sections do not use \(x\) as a network size or threshold-domain
+variable. Figure source may still use \(x\) as a plotting coordinate inside
+PGFPlots, but mathematical claims use \(n\) for active validators, \(q\) for
+configured quorum size, \(q_Q\) for realized quorum size, and \(|C|\) for
+generic non-quorum threshold-domain size.

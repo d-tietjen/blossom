@@ -1,0 +1,84 @@
+\begin{figure}[!t]
+    \centering
+    \begin{tikzpicture}
+      \begin{axis}[
+        xmode=log,
+        ymode=log,
+        axis y line*=left,
+        axis x line*=bottom,
+        xlabel = Network Size ($n$),
+        ylabel= Finality (Fin),
+        scaled y ticks=true,
+        width=0.96\linewidth,
+        height=0.22\textheight,
+        legend style={at={(0.5,1.22)}, anchor=south, legend columns=2, font=\tiny},
+      ]
+
+        \addplot[mark=x,color=black] coordinates{
+            (6,0.4551)
+            (36,1.29)
+            (216,10.95)
+            (1296,59.08)
+          };
+        \addlegendentry{\texttt{1vCPU} v1}
+
+        \addplot[mark=x,color=blue,dashed] coordinates{
+            (6,0.4551)
+            (36,0.645)
+            (216,7.30)
+            (1296,44.31)
+          };
+        \addlegendentry{\texttt{1vCPU} v2}
+
+        \addplot[mark=o,color=black] coordinates{
+            (6,0.2753)
+            (36,0.8490)
+            (216,5.44)
+            (1296,26.64)
+          };
+        \addlegendentry{\texttt{2vCPU} v1}
+
+        \addplot[mark=o,color=blue,dashed] coordinates{
+            (6,0.2753)
+            (36,0.4245)
+            (216,3.6267)
+            (1296,19.98)
+          };
+        \addlegendentry{\texttt{2vCPU} v2}
+
+        \addplot[mark=square,color=black] coordinates{
+            (6,0.2750)
+            (36,0.5693)
+            (216,2.68)
+            (1296,10.59)
+          };
+        \addlegendentry{\texttt{4vCPU} v1}
+
+        \addplot[mark=square,color=blue,dashed] coordinates{
+            (6,0.2750)
+            (36,0.2846)
+            (216,1.7867)
+            (1296,7.9425)
+          };
+        \addlegendentry{\texttt{4vCPU} v2}
+
+        \addplot[mark=triangle,color=black] coordinates{
+            (6,0.2604)
+            (36,0.4895)
+            (216,1.79)
+            (1296,6.13)
+          };
+        \addlegendentry{\texttt{8vCPU} v1}
+
+        \addplot[mark=triangle,color=blue,dashed] coordinates{
+            (6,0.2604)
+            (36,0.2448)
+            (216,1.1933)
+            (1296,4.5975)
+          };
+        \addlegendentry{\texttt{8vCPU} v2}
+      \end{axis}
+    \end{tikzpicture}
+    \caption{Projected v2 finality overlaid on the historical v1 finality benchmark. For network size \(n\) and quorum size \(q=6\), the projection uses \(d=\lceil\log_q n\rceil\) and models v2 as removing one verified consensus wave from the payload-ready path when \(d>1\): \(Fin_{v2}=Fin_{v1}\max(1,d-1)/d\).}
+    \label{fig:test_fin_v2_projection}
+\end{figure}

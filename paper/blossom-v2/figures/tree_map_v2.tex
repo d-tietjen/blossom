@@ -1,0 +1,55 @@
+\begin{figure*}[t]
+    \centering
+    \begin{tikzpicture}[
+        font=\footnotesize,
+        gridcell/.style={draw=gray!45, fill=gray!8, minimum width=0.56cm, minimum height=0.56cm, inner sep=0pt},
+        rowcell/.style={draw=blue!60!black, fill=blue!14, minimum width=0.56cm, minimum height=0.56cm, inner sep=0pt},
+        colcell/.style={draw=violet!60!black, fill=violet!14, minimum width=0.56cm, minimum height=0.56cm, inner sep=0pt},
+        focuscell/.style={draw=black!75, fill=black!82, text=white, minimum width=0.56cm, minimum height=0.56cm, inner sep=0pt, font=\footnotesize\bfseries},
+        prefillarrow/.style={->, draw=teal!70!black, line width=0.7pt},
+        note/.style={anchor=north west, align=left, text width=5.55cm},
+        legend/.style={anchor=west, align=left, text width=5.4cm}
+    ]
+        \node[anchor=west, font=\bfseries\small] at (-0.35, 3.75)
+            {v2 tensor topology for one node \(i=[2,2]\)};
+
+        \foreach \r in {0,...,5} {
+            \foreach \c in {0,...,5} {
+                \node[gridcell] (n\r\c) at ({0.68*\c}, {-0.68*\r + 2.95}) {};
+            }
+        }
+
+        \foreach \c in {0,...,5} {
+            \node[rowcell] (r2\c) at ({0.68*\c}, {-0.68*2 + 2.95}) {};
+        }
+
+        \foreach \r in {0,...,5} {
+            \node[colcell] (c\r2) at ({0.68*2}, {-0.68*\r + 2.95}) {};
+        }
+
+        \node[focuscell] (focus) at ({0.68*2}, {-0.68*2 + 2.95}) {\(i\)};
+
+        \foreach \c in {0,1,3,4,5} {
+            \draw[prefillarrow] (focus) -- (r2\c);
+        }
+        \foreach \r in {0,1,3,4,5} {
+            \draw[prefillarrow] (focus) -- (c\r2);
+        }
+
+        \node[anchor=east, align=right] at (-0.22, 1.60) {dimension \(0\)\\quorum};
+        \node[anchor=south, align=center] at (1.36, 3.23) {dimension \(1\) quorum};
+
+        \node[legend] at (4.70, 2.95)
+            {\textcolor{teal!70!black}{teal arrows}: quorum 0 prefill dispatch\\[0.35em]
+             \textcolor{blue!70!black}{blue cells}: future dimension \(1\) quorum\\[0.35em]
+             \textcolor{violet!70!black}{violet cells}: future dimension \(0\) quorum};
+
+        \node[note] at (4.70, 1.55)
+            {\textbf{Prefill rule}\\[0.25em]
+             \(P_i=(\bigcup_{r<D} Q_i(r))\setminus\{i\}\). For \(D=2\) and \(q=6\), node \(i\) has ten prefill contacts.\\[0.75em]
+             \textbf{Acceptance rule}\\[0.25em]
+             Prefill does not certify \(B_i\). Canonical acceptance still requires signed quorum evidence and deterministic reconciliation.};
+    \end{tikzpicture}
+    \caption{A v2 topology option for the same quorum model. Instead of depicting a radial tree, the diagram shows one node's deterministic tensor coordinates and its non-consensus quorum 0 prefill contacts. Prefill improves initial availability, but canonical acceptance still comes from signed quorum evidence and deterministic reconciliation.}
+    \label{fig:tree_map_v2}
+\end{figure*}
