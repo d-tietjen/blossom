@@ -377,17 +377,42 @@ impl NodeRuntime {
     }
 
     pub(super) fn finish_certified_epoch_install(&self) -> Result<bool> {
+        {
+            let mut state = self.inner.state.write().expect("state lock poisoned");
+            let committed_nonce = state
+                .epochchain
+                .epochchain
+                .last()
+                .ok_or(BlossomError::EmptyEpochChain)?
+                .body
+                .nonce
+                .value();
+            // Match LocalState's epoch-install retention for both transient maps.
+            // The prior target may still carry round evidence; older targets
+            // cannot contribute to the installed head or its next round.
+            let oldest_target = committed_nonce.saturating_sub(1);
+            state
+                .consensus
+                .retain(|crate::state::EpochNonce(_, nonce), _| nonce.value() >= oldest_target);
+            state
+                .prefill_dispatches
+                .retain(|crate::state::EpochNonce(_, nonce), _| nonce.value() >= oldest_target);
+        }
         self.persist_snapshot()?;
         self.publish_epoch_commit()?;
-        let next_target = self.next_epoch_target()?;
-        let self_key = self.self_node().public_key();
-        self.inner
-            .state
-            .write()
-            .expect("state lock poisoned")
-            .get_mut_quorum(&next_target.last_epoch, next_target.nonce, 0)
+        let mut state = self.inner.state.write().expect("state lock poisoned");
+        let head = state
+            .epochchain
+            .epochchain
+            .last()
+            .ok_or(BlossomError::EmptyEpochChain)?;
+        let (head_hash, next_nonce) = (head.hash, head.body.nonce.new_next());
+        let self_key = state.self_node.public_key();
+        state
+            .get_mut_quorum(&head_hash, next_nonce, 0)
             .epoch_started_senders
             .insert(self_key);
+        drop(state);
         self.prune_epoch_started_hints();
         Ok(true)
     }

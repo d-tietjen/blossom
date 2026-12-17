@@ -884,6 +884,18 @@ mod tests {
         let mut parent = genesis.clone();
         let mut hashes = Vec::new();
         for _ in 0..4 {
+            let target_nonce = parent.body.nonce.new_next();
+            {
+                let mut state = runtime.inner.state.write().unwrap();
+                state
+                    .prefill_dispatches
+                    .entry(crate::state::EpochNonce(parent.hash, target_nonce))
+                    .or_default();
+                state
+                    .get_mut_quorum(&parent.hash, target_nonce, 0)
+                    .epoch_started_senders
+                    .insert(signer.public_key());
+            }
             let mut epoch = crate::state::build_verified_epoch(
                 &parent,
                 BTreeMap::new(),
@@ -909,8 +921,41 @@ mod tests {
                     })
                     .unwrap()
             );
+            {
+                let state = runtime.inner.state.read().unwrap();
+                let oldest_target = epoch.body.nonce.value().saturating_sub(1);
+                assert!(
+                    state
+                        .consensus
+                        .keys()
+                        .all(|crate::state::EpochNonce(_, nonce)| nonce.value() >= oldest_target)
+                );
+                assert!(
+                    state
+                        .prefill_dispatches
+                        .keys()
+                        .all(|crate::state::EpochNonce(_, nonce)| nonce.value() >= oldest_target)
+                );
+                assert!(state.consensus.len() <= 3);
+                assert!(state.prefill_dispatches.len() <= 2);
+                assert!(
+                    state
+                        .get_quorum(&parent.hash, target_nonce, 0)
+                        .is_some_and(|quorum| quorum
+                            .epoch_started_senders
+                            .contains(&signer.public_key()))
+                );
+                assert!(
+                    state
+                        .get_quorum(&epoch.hash, epoch.body.nonce.new_next(), 0)
+                        .is_some_and(|quorum| quorum
+                            .epoch_started_senders
+                            .contains(&signer.public_key()))
+                );
+            }
             assert!(runtime.epochchain().epochchain.len() <= 2);
             assert!(runtime.flush_verified_epoch_archive().unwrap());
+            assert!(record_path(&directory, epoch.body.nonce).is_file());
             assert_eq!(runtime.epochchain().epochchain.len(), 1);
             hashes.push(epoch.hash);
             parent = epoch;
