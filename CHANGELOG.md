@@ -10,6 +10,11 @@ public Rust APIs and separately versions consensus and durable wire formats.
 
 ### Added
 
+- Blossom 2.1.0 adds [opt-in mutual TLS](guides/group-peer-tls.md) for
+  `TcpMultiGroupNode` and `TcpServiceClient`. Each connection belongs to
+  one explicit group. Replacing or retiring a group's peer pins closes its
+  old sessions while other groups keep theirs.
+
 - Authenticated membership-lease vote and install RPCs can share the existing
   group-routed TCP listener. Requests bind the requester, group, epoch,
   challenge, and absolute expiry, with bounded payloads and independent

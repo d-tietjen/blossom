@@ -23,21 +23,71 @@ use crate::wire::{
     WireResponse,
 };
 
+#[cfg(feature = "peer-tls")]
+use crate::peer_tls::{Admission, PeerStream, PeerTls};
+#[cfg(feature = "peer-tls")]
+mod authenticated;
+
 const CONNECT_ATTEMPTS: usize = 4;
 const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(10);
 // Covers Blossom's default six-member committee without eviction while the
 // tested 36-node in-process topology stays below a 1,024-descriptor limit.
 const DEFAULT_MAX_POOLED_CONNECTIONS: usize = 6;
 
+/// Plain sockets retain their address-only key. An authenticated socket
+/// also belongs to exactly one approved peer and publication.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct PoolKey {
+    address: String,
+    #[cfg(feature = "peer-tls")]
+    binding: Option<(ConsensusGroupId, u64, crate::PubKey)>,
+}
+
+struct Destination {
+    key: PoolKey,
+    #[cfg(feature = "peer-tls")]
+    admission: Option<Admission>,
+}
+
+enum ServiceSocket {
+    Plain(TcpConnection),
+    #[cfg(feature = "peer-tls")]
+    Authenticated(PeerStream),
+}
+
+impl ServiceSocket {
+    async fn request_frame(&mut self, frame: &EncodedFrame) -> Result<WireResponse> {
+        match self {
+            Self::Plain(socket) => socket.request_frame(frame).await,
+            #[cfg(feature = "peer-tls")]
+            Self::Authenticated(socket) => socket.request(frame).await,
+        }
+    }
+}
+
 struct PooledTcpConnection {
-    connection: Mutex<TcpConnection>,
+    connection: Mutex<ServiceSocket>,
     _slot: OwnedSemaphorePermit,
 }
 
 struct TcpServicePool {
-    connections: Mutex<BTreeMap<String, Arc<PooledTcpConnection>>>,
+    connections: Mutex<BTreeMap<PoolKey, Arc<PooledTcpConnection>>>,
+    #[cfg(feature = "peer-tls")]
+    tls: Option<PeerTls>,
     slots: Arc<Semaphore>,
     max_connections: usize,
+}
+
+impl TcpServicePool {
+    fn new(max_connections: usize) -> Self {
+        Self {
+            connections: Mutex::new(BTreeMap::new()),
+            slots: Arc::new(Semaphore::new(max_connections)),
+            max_connections,
+            #[cfg(feature = "peer-tls")]
+            tls: None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -74,11 +124,7 @@ impl TcpServiceClient {
     pub fn with_max_connections(max_connections: NonZeroUsize) -> Self {
         let max_connections = max_connections.get();
         Self {
-            pool: Arc::new(TcpServicePool {
-                connections: Mutex::new(BTreeMap::new()),
-                slots: Arc::new(Semaphore::new(max_connections)),
-                max_connections,
-            }),
+            pool: Arc::new(TcpServicePool::new(max_connections)),
             group_id: None,
             request_timeout: DEFAULT_TCP_REQUEST_TIMEOUT,
         }
@@ -118,7 +164,7 @@ impl TcpServiceClient {
 
     pub async fn request(&self, service: &Service, request: &WireRequest) -> Result<WireResponse> {
         let frame = self.encode_request_frame(request)?;
-        self.request_frame(service, &frame).await
+        self.timed_exchange(service, &frame).await
     }
 
     pub(crate) fn encode_request_frame(&self, request: &WireRequest) -> Result<EncodedFrame> {
@@ -141,6 +187,18 @@ impl TcpServiceClient {
         service: &Service,
         frame: &EncodedFrame,
     ) -> Result<WireResponse> {
+        #[cfg(feature = "peer-tls")]
+        if self.peer_tls().is_some() {
+            self.check_frame_group(frame)?;
+        }
+        self.timed_exchange(service, frame).await
+    }
+
+    async fn timed_exchange(
+        &self,
+        service: &Service,
+        frame: &EncodedFrame,
+    ) -> Result<WireResponse> {
         tokio::time::timeout(
             self.request_timeout,
             self.request_frame_inner(service, frame),
@@ -151,25 +209,61 @@ impl TcpServiceClient {
         })?
     }
 
-    /// Retry only the identical encoded frame after ordinary transport failure.
-    /// The outer deadline also bounds pool-slot and connection waits.
+    /// Resolve the trust generation once, before waiting for a slot or a
+    /// possible handshake. Never change policy during an exchange.
     async fn request_frame_inner(
         &self,
         service: &Service,
         frame: &EncodedFrame,
     ) -> Result<WireResponse> {
-        let address = service.socket_addr();
-        let connection = self.connection(&address).await?;
+        #[cfg(feature = "peer-tls")]
+        let admission = self.admission(service)?;
+        let destination = Destination {
+            key: PoolKey {
+                address: service.socket_addr(),
+                #[cfg(feature = "peer-tls")]
+                binding: admission
+                    .as_ref()
+                    .map(|a| (a.session.group_id, a.session.generation, a.session.peer)),
+            },
+            #[cfg(feature = "peer-tls")]
+            admission,
+        };
+        #[cfg(feature = "peer-tls")]
+        if let Some(admission) = &destination.admission {
+            return admission
+                .while_current(self.exchange(&destination, frame))
+                .await;
+        }
+        self.exchange(&destination, frame).await
+    }
+
+    async fn exchange(
+        &self,
+        destination: &Destination,
+        frame: &EncodedFrame,
+    ) -> Result<WireResponse> {
+        let connection = self.connection(destination).await?;
         let response = {
             let mut connection = connection.connection.lock().await;
+            #[cfg(feature = "peer-tls")]
+            if let Some(admission) = &destination.admission {
+                admission.check()?;
+            }
             connection.request_frame(frame).await
         };
         match response {
             Ok(response) => Ok(response),
             Err(first_error) => {
-                self.remove_connection(&address, &connection).await;
+                self.remove_connection(&destination.key, &connection).await;
+                // A failed authenticated exchange can have an unknown
+                // application outcome. Never send it a second time.
+                #[cfg(feature = "peer-tls")]
+                if destination.admission.is_some() {
+                    return Err(first_error);
+                }
                 drop(connection);
-                let replacement = self.connection(&address).await?;
+                let replacement = self.connection(destination).await?;
                 let mut replacement = replacement.connection.lock().await;
                 replacement.request_frame(frame).await.map_err(|second_error| {
                     BlossomError::ExternalService(format!("persistent request failed ({first_error}); reconnect failed ({second_error})"))
@@ -178,12 +272,19 @@ impl TcpServiceClient {
         }
     }
 
-    async fn connection(&self, address: &str) -> Result<Arc<PooledTcpConnection>> {
+    async fn connection(&self, destination: &Destination) -> Result<Arc<PooledTcpConnection>> {
+        let key = &destination.key;
+        let address = &key.address;
         let mut last_error = None;
         for attempt in 0..CONNECT_ATTEMPTS {
             let permit = loop {
                 let mut connections = self.pool.connections.lock().await;
-                if let Some(connection) = connections.get(address).cloned() {
+                if let Some(connection) = connections.get(key).cloned() {
+                    #[cfg(feature = "peer-tls")]
+                    if connection.interrupted() {
+                        connections.remove(key);
+                        continue;
+                    }
                     return Ok(connection);
                 }
                 match self.pool.slots.clone().try_acquire_owned() {
@@ -206,18 +307,24 @@ impl TcpServiceClient {
                 drop(connections);
                 tokio::time::sleep(Duration::from_millis(1)).await;
             };
-            match TcpConnection::connect(address).await {
+            match self.dial(destination).await {
                 Ok(connection) => {
                     let connection = Arc::new(PooledTcpConnection {
                         connection: Mutex::new(connection),
                         _slot: permit,
                     });
                     let mut connections = self.pool.connections.lock().await;
+                    #[cfg(feature = "peer-tls")]
+                    if let Some(admission) = &destination.admission {
+                        admission.check()?;
+                    }
                     return Ok(connections
-                        .entry(address.to_string())
+                        .entry(key.clone())
                         .or_insert_with(|| connection.clone())
                         .clone());
                 }
+                #[cfg(feature = "peer-tls")]
+                Err(error) if destination.admission.is_some() => return Err(error),
                 Err(error) => last_error = Some(error),
             }
             if attempt + 1 < CONNECT_ATTEMPTS {
@@ -232,13 +339,31 @@ impl TcpServiceClient {
         }))
     }
 
-    async fn remove_connection(&self, address: &str, failed: &Arc<PooledTcpConnection>) {
+    async fn dial(&self, destination: &Destination) -> Result<ServiceSocket> {
+        let address = &destination.key.address;
+        #[cfg(feature = "peer-tls")]
+        if let Some(tls) = self.peer_tls() {
+            let admission = destination
+                .admission
+                .as_ref()
+                .ok_or(BlossomError::UnknownSender)?;
+            return tls
+                .dial(address, admission)
+                .await
+                .map(ServiceSocket::Authenticated);
+        }
+        TcpConnection::connect(address)
+            .await
+            .map(ServiceSocket::Plain)
+    }
+
+    async fn remove_connection(&self, key: &PoolKey, failed: &Arc<PooledTcpConnection>) {
         let mut connections = self.pool.connections.lock().await;
         if connections
-            .get(address)
+            .get(key)
             .is_some_and(|current| Arc::ptr_eq(current, failed))
         {
-            connections.remove(address);
+            connections.remove(key);
         }
     }
 

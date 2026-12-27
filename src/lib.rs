@@ -77,6 +77,8 @@ pub mod overlay;
 #[cfg(feature = "parallel-networks")]
 /// Coordination records for independent HA and Global Blossom networks.
 pub mod parallel_networks;
+#[cfg(feature = "peer-tls")]
+pub mod peer_tls;
 #[cfg(any(
     feature = "propagation-adaptive",
     feature = "propagation-inventory",
@@ -254,6 +256,8 @@ pub use parallel_networks::{
     HaGroupStateReferenceBody, PARALLEL_NETWORK_SNAPSHOT_VERSION, ParallelNetworkCoordinator,
     ParallelNetworkEvent, ParallelNetworkSnapshot, ParallelNetworkStatus,
 };
+#[cfg(feature = "peer-tls")]
+pub use peer_tls::{PeerCertificate, PeerDirection, PeerSession, PeerTls};
 pub use register::{MessageMatrix, QuorumQueue, Status};
 pub use round_skip::{
     DataDisseminationManifest, DataDisseminationManifestValidation, FutureRoundAssistDecision,
