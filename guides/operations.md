@@ -26,11 +26,13 @@ Responses use the same frame shape with `WireResponse`.
 
 `TcpServiceClient` and the one-shot TCP helpers bound a whole request to thirty
 seconds by default, including connection and response I/O. A pooled client's
-`with_request_timeout` accepts an explicit nonzero total budget, including
-waiting for a pool slot and identical-frame reconnect retries. Choose this
-budget below the embedding application's lease/deadline. A timeout means the
-remote result is unknown: preserve the operation identifier and reconcile
-committed state before retrying a mutation.
+`with_request_timeout` accepts a nonzero total budget that includes waiting
+for a pool slot. Plain TCP includes identical-frame reconnect retries in that
+budget. [Mutual TLS for group peers](group-peer-tls.md) includes the handshake
+and never retries a failed exchange automatically. Choose a budget below the
+embedding application's lease or deadline. A timeout leaves the remote result
+unknown. Preserve the operation identifier and reconcile committed state
+before retrying a mutation.
 
 An in-flight `TcpConnection` exchange owns its socket. Cancellation or an I/O
 error closes the socket; the pool reconnects before reusing that destination.

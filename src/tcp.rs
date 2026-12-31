@@ -925,13 +925,20 @@ impl TcpMultiGroupNode {
     }
 
     pub async fn serve(self, listener: TcpListener) -> Result<()> {
+        // Keep protected sessions within the listener lifetime. Cancelling
+        // serve during a policy replacement must also drop its old sockets.
+        #[cfg(feature = "peer-tls")]
+        let mut protected = self
+            .services
+            .peer_tls()
+            .map(|_| tokio::task::JoinSet::new());
         loop {
             let (stream, _) = listener
                 .accept()
                 .await
                 .map_err(|err| BlossomError::Io(err.to_string()))?;
             let node = self.clone();
-            tokio::spawn(async move {
+            let worker = async move {
                 if let Err(err) = node.handle_connection(stream).await {
                     node.runtime.root_runtime().emit_telemetry_failure(
                         "transport",
@@ -941,12 +948,23 @@ impl TcpMultiGroupNode {
                     );
                     log::error!("connection failed: {err}");
                 }
-            });
+            };
+            #[cfg(feature = "peer-tls")]
+            if let Some(sessions) = &mut protected {
+                while sessions.try_join_next().is_some() {}
+                sessions.spawn(worker);
+                continue;
+            }
+            tokio::spawn(worker);
         }
     }
 
     pub async fn handle_connection(&self, mut stream: TcpStream) -> Result<()> {
         configure_tcp_stream(&stream)?;
+        #[cfg(feature = "peer-tls")]
+        if let Some(policy) = self.services.peer_tls() {
+            return policy.serve(self, stream).await;
+        }
         while let Some(request) = read_wire_request_frame_optional(&mut stream).await? {
             let response = match self.handle_request_frame(request).await {
                 Ok(response) => response,
@@ -989,7 +1007,16 @@ impl TcpMultiGroupNode {
                         })?;
                         Ok(WireResponse::Application(handler(group_id, request).await?))
                     }
-                    request => handle_runtime_request(&runtime, &self.services, request).await,
+                    request => {
+                        // Registration callbacks on a protected listener use
+                        // the same group, peer policy and bounded client pool.
+                        #[cfg(feature = "peer-tls")]
+                        if self.services.peer_tls().is_some() {
+                            let services = self.services.clone().for_group(group_id);
+                            return handle_runtime_request(&runtime, &services, request).await;
+                        }
+                        handle_runtime_request(&runtime, &self.services, request).await
+                    }
                 }
             }
             WireRequest::Application(request) => {
@@ -1212,7 +1239,7 @@ impl TcpConnection {
     }
 }
 
-fn configure_tcp_stream(stream: &TcpStream) -> Result<()> {
+pub(crate) fn configure_tcp_stream(stream: &TcpStream) -> Result<()> {
     stream
         .set_nodelay(true)
         .map_err(|err| BlossomError::Io(err.to_string()))

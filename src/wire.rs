@@ -651,7 +651,12 @@ where
         .ok_or_else(|| BlossomError::Io("connection closed before frame".to_string()))
 }
 
-async fn read_payload_optional<R>(reader: &mut R) -> Result<Option<BytesMut>>
+#[cfg(feature = "peer-tls")]
+mod group_route;
+#[cfg(feature = "peer-tls")]
+pub(crate) use group_route::GroupRoute;
+
+async fn read_payload_size<R>(reader: &mut R) -> Result<Option<usize>>
 where
     R: AsyncRead + Unpin,
 {
@@ -678,6 +683,16 @@ where
         return Err(BlossomError::InvalidFrameSize(len));
     }
 
+    Ok(Some(len))
+}
+
+async fn read_payload_optional<R>(reader: &mut R) -> Result<Option<BytesMut>>
+where
+    R: AsyncRead + Unpin,
+{
+    let Some(len) = read_payload_size(reader).await? else {
+        return Ok(None);
+    };
     let mut bytes = BytesMut::with_capacity(len);
     let mut limited = reader.take(len as u64);
     while bytes.len() < len {

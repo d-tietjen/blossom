@@ -7,6 +7,9 @@ faults, and Byzantine pressure.
 
 Current release: `2.0.0`.
 
+The unreleased 2.1.0 package adds [mutual TLS for group peers](guides/group-peer-tls.md)
+behind the optional `peer-tls` feature.
+
 Minimum supported Rust version: `1.93`. This applies to the full workspace,
 including the HA adapter and benchmark bridge.
 

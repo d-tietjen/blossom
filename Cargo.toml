@@ -1,6 +1,6 @@
 [package]
 name = "blossom-consensus"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2024"
 rust-version = "1.93"
 description = "Native Blossom consensus runtimes for global, active-active, and active-passive deployments."
@@ -44,6 +44,7 @@ high-availability = ["active-active", "dep:hmac"]
 insecure-fast-hash = ["dep:xxhash-rust"]
 telemetry = ["fast-telemetry/macros", "fast-telemetry/runtime"]
 eden-logger = ["dep:eden_logger"]
+peer-tls = ["dep:rustls", "dep:tokio-rustls"]
 observability = ["telemetry", "eden-logger"]
 trusted-checkpoint-dag = []
 parallel-networks = ["high-availability", "trusted-checkpoint-dag"]
@@ -67,12 +68,14 @@ log = "0.4.28"
 openraft = { version = "=0.9.25", features = ["serde", "storage-v2"], optional = true }
 rand_core = { version = "0.6.4", features = ["getrandom"] }
 rs_merkle = "1.5.0"
+rustls = { version = "0.23.49", optional = true, default-features = false, features = ["std", "aws_lc_rs"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
 sha2 = "0.10.9"
 shardlog = "=0.1.0"
 thiserror = "1.0.69"
 tokio = { version = "1.48", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26.4", optional = true, default-features = false }
 xxhash-rust = { version = "0.8.15", features = ["xxh3"], optional = true }
 zeroize = "1.8.2"
 
@@ -80,6 +83,7 @@ zeroize = "1.8.2"
 criterion = "0.7.0"
 env_logger = "0.11.8"
 hegeltest = "=0.28.2"
+rcgen = { version = "0.14.9", default-features = false, features = ["aws_lc_rs_unstable"] }
 socket2 = "0.6"
 tempfile = "3.23"
 

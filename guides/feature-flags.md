@@ -4,6 +4,7 @@
 | --- | ---: | --- |
 | `active-active` | yes | Enable durable application commands, global ordering, certified read barriers, applied completions, and active-active storage. |
 | `fair-block-ordering` | yes | Default trustless fair epoch block ordering for ledger-style execution. |
+| `peer-tls` | no | [Mutual TLS for explicit groups](group-peer-tls.md) on the shared TCP listener and service client. Requires a runtime TLS policy and peer pins. |
 | `filtered-transactions` | no | Commit canonical filtered slots while allowing target nodes to keep full payloads and non-targets to keep tombstones. |
 | `availability-gossip` | no | Gossip and fetch filtered payload availability. Enables `filtered-transactions`. |
 | `external-transaction-hashes` | no | Allow applications to provide stable transaction ids while payload bytes remain block-committed. |
